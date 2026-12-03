@@ -175,12 +175,8 @@ export const deployFtp = async (option: DeployFtpOption): Promise<DeployFtpResul
     const startTime = Date.now()
     const debugEntries: DebugTimingEntry[] = [{ label: '准备本地文件', durationMs: localPrepareMs, detail: `${localFiles.length} 个文件 · 复用文件列表`, group: '前置操作' }]
 
-    console.log(renderDeploymentStart(
-      `${displayName} · ${port === 21 ? host : `${host}:${port}`}`,
-      normalizedAlias ? `${targetDir} · ${normalizedAlias}` : targetDir,
-      localFiles.length, outDir,
-      [`并发 ${concurrency}`, singleBack ? `备份 ${singleBackFiles.join(', ')}` : '按需完整备份', `最多尝试 ${maxRetries} 次`],
-    ))
+    console.log()
+    console.log(renderDeploymentStart('FTP', displayName, targetDir, localFiles.length, outDir))
 
     const connectConfig: FtpConnectConfig = { host, port, user, password, secure, secureOptions }
     const preflightClient = new Client()
@@ -227,7 +223,7 @@ export const deployFtp = async (option: DeployFtpOption): Promise<DeployFtpResul
       if ((await select({ message: '是否上传FTP', choices: ['是', '否'], default: '是' })) === '否') return []
     }
     if (!isMulti) return validConfigs
-    if (validDefault) { console.log(chalk.blue(`使用默认FTP配置: ${defaultFtp}`)); return [validDefault] }
+    if (validDefault) return [validDefault]
     if (defaultConfig) console.log(chalk.yellow(`⚠ 默认FTP配置 "${defaultFtp}" 缺少必需参数，将进行手动选择`))
     const invalid = ftpConfigs.filter((c) => !isValidFtp(c))
     if (invalid.length) {

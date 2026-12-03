@@ -4,7 +4,6 @@ import { mkdir } from 'node:fs/promises'
 import path from 'node:path'
 import { resolveOutDirFile } from '../shared/fs'
 import { formatTimestamp, normalizePathSegments, toError } from '../shared/path'
-import { getPanelDot, renderPanel } from '../shared/terminal'
 import type { TerminalReporter } from '../shared/terminal-reporter'
 import type { BackupSummary } from './types'
 import { createTempDir, createZipFile, normalizeRemotePath, resolveDisplayUrl } from './utils/file'
@@ -13,14 +12,14 @@ const BACKUP_ZIP_RE = /^backup_\d{8}_\d{6}\.zip$/i
 const isSafeName = (name: string) => Boolean(name) && name !== '.' && name !== '..' && !/[\\/\0]|^[a-zA-Z]:/.test(name)
 
 export const renderBackupPanel = (summary: BackupSummary): string => {
+  if (summary.items.length === 1) return `  ${chalk.green('✓')} ${chalk.dim('备份')}  ${chalk.cyan(summary.items[0])}`
   const preview = summary.items.slice(0, 2)
-  return renderPanel(`${getPanelDot('success')} ${summary.title}`, [
-    { label: '结果:', value: chalk.green(`${summary.items.length} 个备份文件`) },
-    ...preview.map((item, i) => ({ label: `文件 ${i + 1}:`, value: chalk.cyan(item), preserveValue: true })),
-    ...(summary.items.length > preview.length
-      ? [{ label: '其余:', value: chalk.gray(`还有 ${summary.items.length - preview.length} 个备份项未展开`) }]
-      : []),
-  ], 'success')
+  const lines = [
+    `  ${chalk.green('✓')} ${chalk.dim('备份')}  ${chalk.green(`${summary.items.length} 个文件`)}`,
+    ...preview.map((item) => `          ${chalk.cyan(item)}`),
+  ]
+  if (summary.items.length > preview.length) lines.push(`          ${chalk.dim(`+ 还有 ${summary.items.length - preview.length} 项`)}`)
+  return lines.join('\n')
 }
 
 const downloadRemoteTree = async (

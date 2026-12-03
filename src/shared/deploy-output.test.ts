@@ -1,5 +1,7 @@
+import { resolve } from 'node:path'
+import { stripVTControlCharacters } from 'node:util'
 import { expect, test } from 'vitest'
-import { renderDebugPanel } from './deploy-output'
+import { renderDebugPanel, renderDeploymentResult, renderDeploymentStart } from './deploy-output'
 
 test('compacts consecutive debug timings by group', () => {
   const output = renderDebugPanel([
@@ -12,4 +14,25 @@ test('compacts consecutive debug timings by group', () => {
   expect(output).toContain('182ms')
   expect(output).not.toContain('扫描本地文件')
   expect(output).not.toContain('预检连接')
+})
+
+test('renders compact modern deployment lines without zero-retry noise or wrapped URLs', () => {
+  const start = stripVTControlCharacters(
+    renderDeploymentStart('FTP', 'events.net.cn', '/site', 2, resolve(process.cwd(), 'dist')),
+  )
+  expect(start).toBe('  FTP  events.net.cn → /site  (2 个文件 · dist)')
+
+  const url = 'https://events.net.cn/__test/vite-plugin-upload/ftp/very/long/path/index.html'
+  const result = stripVTControlCharacters(
+    renderDeploymentResult(
+      [{ success: true, file: 'a', relativeFilePath: 'a.js', name: '/site/a.js', size: 1536, retries: 0 }],
+      { uploadedBytes: 1536, retryCount: 0, failedCount: 0 },
+      0.18,
+      { label: '访问', value: url },
+    ),
+  )
+  expect(result).toContain('180ms')
+  expect(result).not.toContain('次重试')
+  expect(result.split('\n')).toHaveLength(2)
+  expect(result).toContain(`访问  ${url}`)
 })

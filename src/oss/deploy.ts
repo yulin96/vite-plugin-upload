@@ -67,12 +67,7 @@ export const deployOss = async (option: DeployOssOption): Promise<DeployOssResul
 
   const client = new oss({ region, accessKeyId, accessKeySecret, secure, bucket, ...props })
   console.log()
-  console.log(renderDeploymentStart(
-    `${bucket} · ${region}`,
-    normalizedAlias ? `${normalizedUploadDir || '/'} · ${normalizedAlias}` : normalizedUploadDir || '/',
-    files.length, resolvedOutDir,
-    [`并发 ${concurrency}`, `覆盖 ${overwrite ? '允许' : '禁止'}`, manifestFileName ? `清单 ${manifestFileName}` : '清单关闭', `最多尝试 ${retryTimes} 次`],
-  ))
+  console.log(renderDeploymentStart('OSS', `${bucket} · ${region}`, normalizedUploadDir || '/', files.length, resolvedOutDir))
 
   const uploadOne = (task: UploadTask, silentLogs: boolean): Promise<UploadResult> => {
     const useMultipart = task.size >= multipartThreshold
@@ -151,7 +146,7 @@ export const deployOss = async (option: DeployOssOption): Promise<DeployOssResul
     const durationSeconds = finishDeployDisplay(finalResults, totals, startTime, {
       showUploadedFiles, debug, debugEntries,
       extraRow: manifestUrl ? { label: '清单', value: chalk.cyan(manifestUrl), preserveValue: true, wrapValue: false } : undefined,
-      successText: manifestUrl ? `${results.length} 个产物 + 1 个清单 · 全部成功` : undefined,
+      successText: manifestUrl ? `${results.length} 个产物 + 1 个清单` : undefined,
     })
     if (!showUploadedFiles) console.log()
     return {

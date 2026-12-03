@@ -1,7 +1,8 @@
 import chalk from 'chalk'
 import { stat } from 'node:fs/promises'
+import { isAbsolute, relative } from 'node:path'
 import { mapWithConcurrency } from './concurrency'
-import { toError } from './path'
+import { normalizeSlash, toError } from './path'
 import { formatBytes, formatDuration, getLogSymbol, getPanelDot, renderInlineStats, renderPanel, type TerminalRow } from './terminal'
 
 export interface DebugTimingEntry { label: string; durationMs: number; detail?: string; group?: string }
@@ -27,13 +28,13 @@ export const prepareLocalFiles = <T extends Record<string, unknown>>(
     catch (err) { return { ...base, relativeFilePath, size: 0, error: toError(err) } }
   })
 
-export const renderDeploymentStart = (location: string, destination: string, fileCount: number, outDir: string, strategy: string[]) =>
-  renderPanel(`${getPanelDot('info')} 准备部署`, [
-    { label: '位置', value: chalk.green(location) },
-    { label: '目标', value: chalk.yellow(destination), preserveValue: true },
-    { label: '文件', value: chalk.blue(`${fileCount} 个 · ${outDir}`), preserveValue: true },
-    { label: '策略', value: renderInlineStats(strategy) },
-  ])
+const formatDisplayOutDir = (outDir: string): string => {
+  const rel = normalizeSlash(relative(process.cwd(), outDir))
+  return rel && !rel.startsWith('..') && !isAbsolute(rel) ? rel : outDir
+}
+
+export const renderDeploymentStart = (tag: string, location: string, destination: string, fileCount: number, outDir: string) =>
+  `  ${chalk.cyan.bold(tag)}  ${chalk.bold(location)} ${chalk.dim('→')} ${destination}  ${chalk.dim(`(${fileCount} 个文件 · ${formatDisplayOutDir(outDir)})`)}`
 
 export const uploadTotals = (results: UploadResult[]) => {
   let uploadedBytes = 0, retryCount = 0, failedCount = 0
@@ -50,21 +51,25 @@ export const renderDeploymentResult = (
   { uploadedBytes, retryCount, failedCount }: ReturnType<typeof uploadTotals>,
   durationSeconds: number,
   extraRow?: TerminalRow,
-  successText = `${results.length}/${results.length} 全部成功`,
+  successText = `${results.length}/${results.length}`,
 ) => {
   const speed = durationSeconds > 0 ? uploadedBytes / durationSeconds : 0
-  const rows: TerminalRow[] = [
-    { label: '结果', value: failedCount ? chalk.yellow(`成功 ${results.length - failedCount} 个，失败 ${failedCount} 个`) : chalk.green(successText) },
-    { label: '统计', value: renderInlineStats([`${retryCount} 次重试`, formatBytes(uploadedBytes), `平均速度 ${formatBytes(speed)}/s`, formatDuration(durationSeconds)]) },
-    ...(extraRow ? [extraRow] : []),
-  ]
+  const stats = renderInlineStats([
+    failedCount ? chalk.yellow(`成功 ${results.length - failedCount} · 失败 ${failedCount}`) : chalk.green(successText),
+    formatBytes(uploadedBytes),
+    formatDuration(durationSeconds),
+    speed > 0 && chalk.dim(`${formatBytes(speed)}/s`),
+    retryCount > 0 && chalk.yellow(`${retryCount} 次重试`),
+  ])
+  const icon = failedCount ? chalk.yellow('⚠') : chalk.green('✓')
+  const lines = [`  ${icon} ${chalk.dim('完成')}  ${stats}`]
+  if (extraRow) lines.push(`    ${chalk.dim(extraRow.label)}  ${extraRow.value}`)
   if (failedCount) {
     const failures = results.filter((r) => !r.success).slice(0, 2)
-    failures.forEach((r, i) => rows.push({ label: `失败 ${i + 1}`, value: chalk.red(`${r.name} · ${r.error?.message || 'unknown error'}`), preserveValue: true }))
-    if (failedCount > failures.length) rows.push({ label: '其余', value: chalk.gray(`还有 ${failedCount - failures.length} 个失败项未展开`) })
+    failures.forEach((r) => lines.push(`    ${chalk.red('失败')}  ${chalk.red(r.name)} ${chalk.dim(`· ${r.error?.message || 'unknown error'}`)}`))
+    if (failedCount > failures.length) lines.push(`    ${chalk.dim(`+ 还有 ${failedCount - failures.length} 个失败项`)}`)
   }
-  const tone = failedCount ? 'warning' : 'success'
-  return renderPanel(`${getPanelDot(tone)} 部署完成`, rows, tone)
+  return lines.join('\n')
 }
 
 const fmtMs = (ms: number) => (ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(ms >= 10_000 ? 1 : 2)}s`)

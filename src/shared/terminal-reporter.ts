@@ -18,12 +18,12 @@ export const renderUploadProgress = (s: UploadProgressSnapshot, width = 100): st
   const parts = [
     chalk.bold(`${pct}%`),
     width >= 72 && buildCapsuleBar(ratio, width >= 96 ? 18 : 10),
-    `${s.completed}/${s.totalFiles}`,
-    width >= 58 && `${formatBytes(s.uploadedBytes)}/${formatBytes(s.totalBytes)}`,
-    chalk.magenta(`${formatBytes(speed)}/s`),
-    formatDuration(s.elapsedSeconds),
+    chalk.dim(`${s.completed}/${s.totalFiles}`),
+    width >= 58 && chalk.dim(`${formatBytes(s.uploadedBytes)}/${formatBytes(s.totalBytes)}`),
+    chalk.cyan(`${formatBytes(speed)}/s`),
+    chalk.dim(formatDuration(s.elapsedSeconds)),
   ]
-  return `${chalk.cyan(FRAMES[(s.frameIndex ?? 0) % FRAMES.length])} ${chalk.gray('上传')} ${renderInlineStats(parts)}`
+  return `  ${chalk.cyan(FRAMES[(s.frameIndex ?? 0) % FRAMES.length])} ${renderInlineStats(parts)}`
 }
 
 export class TerminalReporter {
@@ -46,7 +46,7 @@ export class TerminalReporter {
   spinner(initialText: string): TerminalSpinner | null {
     if (!this.interactive) return null
     let text = initialText, frame = 0, active = true
-    const render = () => active && this.update(`${chalk.cyan(FRAMES[frame % FRAMES.length])} ${text}`)
+    const render = () => active && this.update(`  ${chalk.cyan(FRAMES[frame % FRAMES.length])} ${chalk.dim(text)}`)
     render()
     const timer = setInterval(() => { frame++; render() }, 80).unref()
     const finish = (msg?: string, sym?: string) => {
