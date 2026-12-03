@@ -1,18 +1,22 @@
+import fc from 'fast-check'
 import { expect, test } from 'vitest'
-import { appendCliValue, readCliValue } from './cli'
+import { parseDeployArgs, readCliValue } from './cli'
 
-test('shares CLI value parsing and repeated option handling', () => {
+test('reads a CLI value after its flag', () => {
   expect(readCliValue(['--outDir', 'dist'], 0, '--outDir')).toBe('dist')
-  expect(() => readCliValue(['--outDir'], 0, '--outDir')).toThrow('--outDir requires a value')
-  expect(appendCliValue(appendCliValue(undefined, 'a'), 'b')).toEqual(['a', 'b'])
 })
 
 test.each([[], ['--outDir'], ['--outDir', '--debug'], ['--outDir', '']].map((args) => ({ args })))('rejects missing CLI values $args', ({ args }) => {
   expect(() => readCliValue(args, 0, '--outDir')).toThrow('--outDir requires a value')
 })
 
-test('appends repeated options without mutating the previous array', () => {
-  const previous = ['a', 'b']
-  expect(appendCliValue(previous, 'c')).toEqual(['a', 'b', 'c'])
-  expect(previous).toEqual(['a', 'b'])
+test('repeated CLI values retain order and preserve the singleton shapes', () => {
+  fc.assert(fc.property(fc.array(fc.string().map((name) => `dir/${name}`)), (values) => {
+    const { option } = parseDeployArgs<{ skip?: string | string[]; singleBackFiles?: string[] }>(
+      values.flatMap((name) => ['--skip', name, '--single-back-file', name]),
+      { '--skip': 'repeat', '--single-back-file': { key: 'singleBackFiles', value: 'list' } },
+    )
+    expect(option.skip).toEqual(values.length > 1 ? values : values[0])
+    expect(option.singleBackFiles).toEqual(values.length ? values : undefined)
+  }))
 })

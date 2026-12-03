@@ -1,3 +1,5 @@
+import fc from 'fast-check'
+import { stripVTControlCharacters } from 'node:util'
 import { expect, test } from 'vitest'
 import { renderPanel } from './terminal'
 
@@ -29,4 +31,20 @@ test('does not add trailing spaces to panel rows', () => {
   const output = renderPanel('部署完成', [{ label: '结果:', value: '10/10 全部成功' }])
 
   expect(output.split('\n').every((line) => !line.endsWith(' '))).toBe(true)
+})
+
+test('terminal panels align labels and preserve a complete manifest URL at any width', () => {
+  fc.assert(fc.property(
+    fc.integer({ min: 12, max: 200 }),
+    fc.array(fc.constantFrom('项目', 'path', 'x', 'a%20b'), { minLength: 1, maxLength: 50 }),
+    fc.constantFrom(':', '：', ':  '),
+    (width, segments, colon) => {
+      const url = `https://cdn.example.com/${segments.join('/')}/oss-manifest.json`
+      const lines = stripVTControlCharacters(renderPanel('部署完成', [
+        { label: `结果${colon}`, value: '1/1' },
+        { label: `部署清单${colon}`, value: url, preserveValue: true, wrapValue: false },
+      ], 'success', undefined, width)).split('\n')
+      expect(lines).toEqual(['部署完成', '  结果      1/1', `  部署清单  ${url}`])
+    },
+  ))
 })

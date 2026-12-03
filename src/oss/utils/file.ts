@@ -3,7 +3,7 @@ import { createReadStream } from 'node:fs'
 import { readdir, rm } from 'node:fs/promises'
 import { resolve } from 'node:path'
 
-const GARBAGE_FILE_REGEX = /(?:Thumbs\.db|\.DS_Store)$/i
+const metadataFiles = new Set(['thumbs.db', '.ds_store'])
 
 export const getFileMd5 = (filePath: string): Promise<string> => {
   return new Promise((resolvePromise, reject) => {
@@ -31,7 +31,7 @@ export const removeEmptyDirectories = async (rootDir: string): Promise<string[]>
         continue
       }
 
-      if (!GARBAGE_FILE_REGEX.test(entry.name)) {
+      if (!metadataFiles.has(entry.name.toLowerCase())) {
         hasNonEmptyContent = true
       }
     }

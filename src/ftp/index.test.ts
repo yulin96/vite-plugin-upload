@@ -19,7 +19,7 @@ test('deploys the resolved output directory once at closeBundle', async () => {
   hook(plugin.configResolved).call({} as never, { root: '/project', build: { outDir: 'output' } } as never)
   await hook(plugin.closeBundle).call({} as never)
   expect(deployFtp).toHaveBeenCalledTimes(1)
-  expect(deployFtp).toHaveBeenCalledWith(expect.objectContaining({ outDir: resolve('/project', 'output'), open: true }))
+  expect(deployFtp).toHaveBeenCalledWith(expect.objectContaining({ outDir: resolve('/project', 'output').replaceAll('\\', '/'), open: true }))
 })
 
 test.each(['closed', 'build failed', 'config missing', 'resolved config missing'])(
@@ -57,5 +57,5 @@ test('recovers the same plugin instance after a failed build', async () => {
   if (plugin.buildStart) hook(plugin.buildStart).call({} as never, {} as never)
   hook(plugin.buildEnd).call({} as never)
   await hook(plugin.closeBundle).call({} as never)
-  expect(deployFtp).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ outDir: resolve('/project', 'dist') }))
+  expect(deployFtp).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ outDir: resolve('/project', 'dist').replaceAll('\\', '/') }))
 })

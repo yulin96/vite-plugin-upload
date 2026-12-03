@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { loadDeployConfig, readCliValue } from '../shared/cli'
+import { loadDeployConfig, parseDeployArgs } from '../shared/cli'
 import { deployOss } from './deploy'
 import type { DeployOssOption } from './types'
 
@@ -40,87 +40,29 @@ Options:
   -h, --help               Show help
 `.trim()
 
-const parseArgs = (args: string[]): { configPath?: string; option: Partial<DeployOssOption>; help: boolean } => {
-  const option: Partial<DeployOssOption> = {}
-  let configPath: string | undefined
-  let help = false
-
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i]
-
-    switch (arg) {
-      case '-h':
-      case '--help':
-        help = true
-        break
-      case '--config':
-        configPath = readCliValue(args, i, arg)
-        i++
-        break
-      case '--outDir':
-      case '--uploadDir':
-      case '--region':
-      case '--bucket':
-      case '--accessKeyId':
-      case '--accessKeySecret':
-      case '--configBase':
-      case '--alias': {
-        const key = arg.slice(2) as keyof DeployOssOption
-        option[key] = readCliValue(args, i, arg) as never
-        i++
-        break
-      }
-      case '--skip': {
-        const value = readCliValue(args, i, arg)
-        option.skip = Array.isArray(option.skip) ? [...option.skip, value] : option.skip ? [option.skip, value] : value
-        i++
-        break
-      }
-      case '--manifest': {
-        const next = args[i + 1]
-        if (next && !next.startsWith('-')) {
-          option.manifest = { fileName: next }
-          i++
-        } else {
-          option.manifest = true
-        }
-        break
-      }
-      case '--debug':
-        option.debug = true
-        break
-      case '--no-fancy':
-        option.fancy = false
-        break
-      case '--no-cache':
-        option.noCache = true
-        break
-      case '--no-overwrite':
-        option.overwrite = false
-        break
-      case '--no-fail-on-error':
-        option.failOnError = false
-        break
-      case '--concurrency':
-      case '--retryTimes':
-      case '--multipartThreshold':
-      case '--partSize':
-      case '--multipartConcurrency': {
-        const key = arg.slice(2) as 'concurrency' | 'retryTimes' | 'multipartThreshold' | 'partSize' | 'multipartConcurrency'
-        option[key] = Number(readCliValue(args, i, arg))
-        i++
-        break
-      }
-      default:
-        throw new Error(`Unknown option: ${arg}`)
-    }
-  }
-
-  return { configPath, option, help }
-}
-
 const main = async () => {
-  const { configPath, option, help } = parseArgs(process.argv.slice(2))
+  const { configPath, option, help } = parseDeployArgs<DeployOssOption>(process.argv.slice(2), {
+    '--outDir': 'text',
+    '--uploadDir': 'text',
+    '--region': 'text',
+    '--bucket': 'text',
+    '--accessKeyId': 'text',
+    '--accessKeySecret': 'text',
+    '--configBase': 'text',
+    '--alias': 'text',
+    '--skip': 'repeat',
+    '--manifest': 'filename',
+    '--concurrency': 'number',
+    '--retryTimes': 'number',
+    '--multipartThreshold': 'number',
+    '--partSize': 'number',
+    '--multipartConcurrency': 'number',
+    '--debug': { key: 'debug', value: true },
+    '--no-fancy': { key: 'fancy', value: false },
+    '--no-cache': { key: 'noCache', value: true },
+    '--no-overwrite': { key: 'overwrite', value: false },
+    '--no-fail-on-error': { key: 'failOnError', value: false },
+  })
 
   if (help) {
     console.log(helpText)

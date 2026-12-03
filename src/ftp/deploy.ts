@@ -4,23 +4,22 @@ import chalk from 'chalk'
 import { stat } from 'node:fs/promises'
 import path from 'node:path'
 import { mapWithConcurrency } from '../shared/concurrency'
-import { createUploadQueue, isHtmlFile } from '../shared/upload-queue'
-import { printUploadedFiles, renderDebugPanel, type DebugTimingEntry } from '../shared/deploy-output'
+import { uploadBatch, type UploadWorker } from '../shared/upload-batch'
+import { printUploadedFiles, renderDebugPanel, renderDeploymentResult, renderDeploymentStart, uploadTotals, type DebugTimingEntry } from '../shared/deploy-output'
 import { TerminalReporter } from '../shared/terminal-reporter'
 import { createBackupFile, createSingleBackup, renderBackupPanel } from './backup'
 import type {
-  BackupSummary,
   DeployFtpOption,
   DeployFtpResult,
   DeployTargetResult,
   FtpConfig,
   FtpConnectConfig,
   UploadResult,
-  UploadTask,
+  ValidFtpConfig,
 } from './types'
 import { getFtpUploadFiles } from './utils/file'
 import { connectWithRetry, sleep, validateFtpConfig } from './utils/ftp'
-import { getLogSymbol, getPanelDot, renderInlineStats, renderPanel, type TerminalRow } from './utils/output'
+import { getLogSymbol } from '../shared/terminal'
 import {
   normalizeFtpUploadPath,
   normalizeRemotePath,
@@ -28,7 +27,6 @@ import {
   normalizeUrlLikeBase,
   resolveDisplayUrl,
 } from './utils/path'
-import { formatBytes, formatDuration } from './utils/progress'
 
 interface UploadDebugMetrics {
   connectMs: number
@@ -49,8 +47,8 @@ interface LocalUploadFile {
   error?: Error
 }
 
-interface ReusableUploadClient {
-  client: Client
+interface FtpUploadTask extends LocalUploadFile {
+  name: string
 }
 
 export const deployFtp = async (option: DeployFtpOption): Promise<DeployFtpResult> => {
@@ -88,7 +86,6 @@ export const deployFtp = async (option: DeployFtpOption): Promise<DeployFtpResul
   const outDir = normalizeSlash(path.resolve(optionOutDir))
 
   const reporter = new TerminalReporter({ fancy })
-  const useInteractiveOutput = reporter.interactive
 
   if (!open) {
     return {
@@ -100,6 +97,9 @@ export const deployFtp = async (option: DeployFtpOption): Promise<DeployFtpResul
     }
   }
 
+  const validConfigs = ftpConfigs.filter(validateFtpConfig)
+  const defaultConfig = defaultFtp ? ftpConfigs.find((ftp) => ftp.name === defaultFtp) : undefined
+  const validDefault = defaultConfig && validateFtpConfig(defaultConfig) ? defaultConfig : undefined
   const validateOptions = (): string[] => {
     const errors: string[] = []
 
@@ -121,18 +121,17 @@ export const deployFtp = async (option: DeployFtpOption): Promise<DeployFtpResul
         errors.push('ftps is required and must not be empty')
       }
 
-      if (defaultFtp && !ftpConfigs.some((ftp) => ftp.name === defaultFtp)) {
+      if (defaultFtp && !defaultConfig) {
         errors.push(`defaultFtp "${defaultFtp}" does not match any ftp.name`)
       }
 
-      const validConfigCount = ftpConfigs.filter(validateFtpConfig).length
-      if (autoUpload && validConfigCount > 1 && !defaultFtp) {
+      if (autoUpload && validConfigs.length > 1 && !defaultFtp) {
         errors.push('autoUpload with multiple FTP servers requires defaultFtp')
       }
-      if (autoUpload && defaultFtp && !validateFtpConfig(ftpConfigs.find((ftp) => ftp.name === defaultFtp) || {})) {
+      if (autoUpload && defaultFtp && !validDefault) {
         errors.push('autoUpload requires a valid defaultFtp')
       }
-      if (validConfigCount === 0) {
+      if (validConfigs.length === 0) {
         errors.push('at least one ftp config requires host, user and password')
       }
     } else {
@@ -146,40 +145,29 @@ export const deployFtp = async (option: DeployFtpOption): Promise<DeployFtpResul
   }
 
   const uploadFileWithRetry = async (
-    task: UploadTask,
+    task: FtpUploadTask,
     context: {
       client: Client
       ensureConnected: () => Promise<void>
       ensureRemoteDir: (remoteDir: string) => Promise<void>
       markDisconnected: () => void
-      silentLogs: boolean
-      maxRetries: number
-      retryDelay: number
-      debugMetrics?: UploadDebugMetrics
+      debugMetrics: UploadDebugMetrics
     },
   ): Promise<UploadResult> => {
-    for (let attempt = 1; attempt <= context.maxRetries; attempt++) {
+    const file = { file: task.filePath, relativeFilePath: task.relativeFilePath, name: task.name, size: task.size }
+    for (let attempt = 1; ; attempt++) {
       try {
         await context.ensureConnected()
 
-        const remoteDir = normalizeSlash(path.posix.dirname(task.remotePath))
+        const remoteDir = normalizeSlash(path.posix.dirname(task.name))
         if (remoteDir && remoteDir !== '.') {
           await context.ensureRemoteDir(remoteDir)
         }
 
         const uploadStartedAt = Date.now()
-        await context.client.uploadFrom(task.filePath, path.posix.basename(task.remotePath))
-        if (context.debugMetrics) {
-          context.debugMetrics.uploadMs += Date.now() - uploadStartedAt
-        }
-        return {
-          success: true,
-          file: task.filePath,
-          relativeFilePath: task.relativeFilePath,
-          name: task.remotePath,
-          size: task.size,
-          retries: attempt - 1,
-        }
+        await context.client.uploadFrom(task.filePath, path.posix.basename(task.name))
+        context.debugMetrics.uploadMs += Date.now() - uploadStartedAt
+        return { ...file, success: true, retries: attempt - 1 }
       } catch (error) {
         context.markDisconnected()
         try {
@@ -188,39 +176,21 @@ export const deployFtp = async (option: DeployFtpOption): Promise<DeployFtpResul
           // ignore close errors
         }
 
-        if (attempt === context.maxRetries) {
-          if (!context.silentLogs) {
+        if (attempt === maxRetries) {
+          if (!reporter.interactive) {
             console.log(
               `${chalk.red('✗')} ${task.filePath} => ${error instanceof Error ? error.message : String(error)}`,
             )
           }
 
-          return {
-            success: false,
-            file: task.filePath,
-            relativeFilePath: task.relativeFilePath,
-            name: task.remotePath,
-            size: task.size,
-            retries: attempt - 1,
-            error: error as Error,
-          }
+          return { ...file, success: false, retries: attempt - 1, error: error as Error }
         }
 
-        if (!context.silentLogs) {
-          console.log(`${chalk.yellow('⚠')} ${task.filePath} 上传失败，正在重试 (${attempt}/${context.maxRetries})...`)
+        if (!reporter.interactive) {
+          console.log(`${chalk.yellow('⚠')} ${task.filePath} 上传失败，正在重试 (${attempt}/${maxRetries})...`)
         }
-        await sleep(context.retryDelay * attempt)
+        await sleep(retryDelay * attempt)
       }
-    }
-
-    return {
-      success: false,
-      file: task.filePath,
-      relativeFilePath: task.relativeFilePath,
-      name: task.remotePath,
-      size: task.size,
-      retries: context.maxRetries,
-      error: new Error('Max retries exceeded'),
     }
   }
 
@@ -228,63 +198,21 @@ export const deployFtp = async (option: DeployFtpOption): Promise<DeployFtpResul
     connectConfig: FtpConnectConfig
     files: LocalUploadFile[]
     targetDir: string
-    windowSize?: number
-    reusableClient?: ReusableUploadClient
+    preflightClient: Client
   }): Promise<UploadBatchExecution> => {
-    const { connectConfig, files, targetDir, windowSize = concurrency, reusableClient } = context
-    const results: UploadResult[] = []
-    const debugEntries: DebugTimingEntry[] = []
-    const totalFiles = files.length
-    const tasks: UploadTask[] = []
-
-    let completed = 0
-    let failed = 0
-    let uploadedBytes = 0
-
+    const { connectConfig, files, targetDir, preflightClient } = context
     const taskPrepareStartedAt = Date.now()
-    const taskCandidates = files.map((file) => {
-      const remotePath = normalizeRemotePath(targetDir, file.relativeFilePath)
-      return file.error ?
-        { task: null, ...file, remotePath }
-        : { task: { filePath: file.filePath, relativeFilePath: file.relativeFilePath, remotePath, size: file.size } as UploadTask }
-    })
-
-    for (const candidate of taskCandidates) {
-      if (candidate.task) {
-        tasks.push(candidate.task)
-      } else {
-        failed++
-        completed++
-        results.push({
-          success: false,
-          file: candidate.filePath,
-          relativeFilePath: candidate.relativeFilePath,
-          name: candidate.remotePath,
-          size: 0,
-          retries: 0,
-          error: candidate.error,
-        })
-      }
-    }
-
-    debugEntries.push({
+    const candidates = files.map((file) => ({ ...file, name: normalizeRemotePath(targetDir, file.relativeFilePath) }))
+    const debugEntries: DebugTimingEntry[] = [{
       label: '生成上传任务',
       durationMs: Date.now() - taskPrepareStartedAt,
-      detail: `${tasks.length} 个文件`,
+      detail: `${files.filter((file) => !file.error).length} 个文件`,
       group: '前置操作',
-    })
-
+    }]
+    candidates.sort((left, right) => left.error || right.error
+      ? Number(Boolean(right.error)) - Number(Boolean(left.error))
+      : left.name.localeCompare(right.name))
     const normalizedTargetDir = normalizeFtpUploadPath(targetDir)
-    tasks.sort((left, right) => left.remotePath.localeCompare(right.remotePath))
-
-    const totalBytes = tasks.reduce((sum, task) => sum + task.size, 0)
-    const startAt = Date.now()
-    const entryCount = tasks.filter((task) => isHtmlFile(task.relativeFilePath)).length
-    const safeWindowSize = Math.max(1, Math.min(windowSize, Math.max(entryCount, tasks.length - entryCount)))
-    const silentLogs = Boolean(useInteractiveOutput)
-    let spinnerFrameIndex = 0
-    const reportEvery = Math.max(1, Math.ceil(totalFiles / 6))
-    let lastReportedCompleted = -1
     const debugMetrics: UploadDebugMetrics = {
       connectMs: 0,
       rootDirMs: 0,
@@ -292,52 +220,10 @@ export const deployFtp = async (option: DeployFtpOption): Promise<DeployFtpResul
       uploadMs: 0,
     }
 
-    const updateProgress = () => {
-      const elapsedSeconds = (Date.now() - startAt) / 1000
-      const speed = elapsedSeconds > 0 ? uploadedBytes / elapsedSeconds : 0
-
-      if (!reporter.interactive) {
-        const progressRatio = totalFiles > 0 ? completed / totalFiles : 1
-        const percentage = Math.round(progressRatio * 100)
-        if (completed === 0 && totalFiles > 0) return
-        if (completed === lastReportedCompleted) return
-        if (completed === totalFiles || completed % reportEvery === 0) {
-          console.log(
-            `${chalk.gray('上传进度')} ${renderInlineStats([
-              chalk.bold(`${completed}/${totalFiles}`),
-              `${percentage}%`,
-              `${formatBytes(uploadedBytes)}/${formatBytes(totalBytes)}`,
-              `${formatBytes(speed)}/s`,
-            ])}`,
-          )
-          lastReportedCompleted = completed
-        }
-        return
-      }
-
-      reporter.progress({
-        completed,
-        totalFiles,
-        uploadedBytes,
-        totalBytes,
-        elapsedSeconds,
-        frameIndex: spinnerFrameIndex,
-      })
-    }
-
-    const refreshTimer =
-      reporter.interactive ?
-        setInterval(() => {
-          spinnerFrameIndex = (spinnerFrameIndex + 1) % 10
-          updateProgress()
-        }, 120)
-      : null
-    const queue = createUploadQueue(tasks, (task) => isHtmlFile(task.relativeFilePath), failed > 0)
     const ensuredRelativeDirs = new Set<string>()
 
-    const runWorker = async (seed?: ReusableUploadClient) => {
-      const client = seed?.client ?? new Client()
-      const ownsClient = !seed
+    const runWorker = async (worker: UploadWorker<FtpUploadTask>, seed?: Client) => {
+      const client = seed ?? new Client()
       let connected = Boolean(seed)
       let currentRelativeDir = ''
       let rooted = Boolean(seed)
@@ -388,69 +274,18 @@ export const deployFtp = async (option: DeployFtpOption): Promise<DeployFtpResul
       }
 
       try {
-        while (true) {
-          const task = await queue.next()
-          if (!task) return
-          updateProgress()
-
-          const result = await uploadFileWithRetry(task, {
-            client,
-            ensureConnected,
-            ensureRemoteDir,
-            markDisconnected,
-            silentLogs,
-            maxRetries,
-            retryDelay,
-            debugMetrics,
-          })
-
-          queue.complete(task, result.success)
-          completed++
-          if (result.success) uploadedBytes += result.size
-          else failed++
-          results.push(result)
-          updateProgress()
-        }
+        await worker((task) => uploadFileWithRetry(task, {
+          client, ensureConnected, ensureRemoteDir, markDisconnected,
+          debugMetrics,
+        }))
       } finally {
-        if (ownsClient) client.close()
+        if (!seed) client.close()
       }
     }
 
-    updateProgress()
-
-    try {
-      const newClientWorkerCount = reusableClient ? safeWindowSize - 1 : safeWindowSize
-      const workers = reusableClient ? [runWorker(reusableClient)] : []
-      workers.push(...Array.from({ length: newClientWorkerCount }, () => runWorker()))
-      await Promise.all(workers)
-    } finally {
-      if (refreshTimer) clearInterval(refreshTimer)
-    }
-
-    for (const task of queue.skippedEntries()) {
-      results.push({ success: false, file: task.filePath, relativeFilePath: task.relativeFilePath, name: task.remotePath,
-        size: task.size, retries: 0, error: new Error('HTML upload skipped because an asset failed') })
-      completed++
-      failed++
-    }
-    updateProgress()
-
-    if (reporter.interactive) {
-      const elapsedSeconds = (Date.now() - startAt) / 1000
-      reporter.progress({
-        completed,
-        totalFiles,
-        uploadedBytes,
-        totalBytes,
-        elapsedSeconds,
-        frameIndex: spinnerFrameIndex,
-      })
-      reporter.clear()
-    } else if (failed > 0) {
-      console.log(`${getLogSymbol('warning')} 文件上传结束，成功 ${completed - failed}/${totalFiles}，失败 ${failed}`)
-    } else {
-      console.log(`${getLogSymbol('success')} 文件上传完成 (${totalFiles}/${totalFiles})`)
-    }
+    const batch = await uploadBatch(candidates, concurrency, reporter, '文件上传完成', (worker, count) =>
+      Promise.all(Array.from({ length: count }, (_, index) => runWorker(worker, index === 0 ? preflightClient : undefined))),
+    )
 
     debugEntries.push(
       {
@@ -470,31 +305,23 @@ export const deployFtp = async (option: DeployFtpOption): Promise<DeployFtpResul
       {
         label: '文件传输合计',
         durationMs: debugMetrics.uploadMs,
-        detail: `${tasks.length} 个文件 · ${safeWindowSize} 路并发 worker 耗时之和`,
+        detail: `${batch.taskCount} 个文件 · ${batch.workers} 路并发 worker 耗时之和`,
       },
       {
         label: '上传墙钟耗时',
-        durationMs: Date.now() - startAt,
+        durationMs: batch.durationMs,
       },
     )
 
-    return { results, debugEntries }
+    return { results: batch.results, debugEntries }
   }
 
   const deploySingleTarget = async (
-    ftpConfig: FtpConfig,
+    ftpConfig: ValidFtpConfig,
     normalizedUploadPath: string,
   ): Promise<DeployTargetResult> => {
     const { host, port = 21, user, password, alias = '', name, secure, secureOptions } = ftpConfig
     const normalizedAlias = alias ? normalizeUrlLikeBase(alias) : ''
-
-    if (!host || !user || !password) {
-      console.error(chalk.red(`❌ FTP配置 "${name || host || '未知'}" 缺少必需参数:`))
-      if (!host) console.error(chalk.red('  - 缺少 host'))
-      if (!user) console.error(chalk.red('  - 缺少 user'))
-      if (!password) console.error(chalk.red('  - 缺少 password'))
-      return { name: name || host || 'unknown', totalFiles: 0, failedCount: 1 }
-    }
 
     const displayName = name || host
     const resultName = normalizedUploadPaths.length > 1 ? `${displayName} ${normalizedUploadPath}` : displayName
@@ -509,38 +336,15 @@ export const deployFtp = async (option: DeployFtpOption): Promise<DeployFtpResul
     })
     const totalFiles = allFiles.length
 
-    console.log(
-      renderPanel(
-        `${getPanelDot('info')} 准备部署`,
-        [
-          {
-            label: '位置:',
-            value: chalk.green(`${displayName} · ${port === 21 ? host : `${host}:${port}`}`),
-          },
-          {
-            label: '目标:',
-            value: chalk.yellow(
-              normalizedAlias ? `${normalizedUploadPath} · ${normalizedAlias}` : normalizedUploadPath,
-            ),
-            preserveValue: true,
-          },
-          {
-            label: '文件:',
-            value: chalk.blue(`${totalFiles} 个 · ${outDir}`),
-            preserveValue: true,
-          },
-          {
-            label: '策略:',
-            value: renderInlineStats([
-              `并发 ${concurrency}`,
-              singleBack ? `备份 ${singleBackFiles.join(', ')}` : '按需完整备份',
-              `最多尝试 ${maxRetries} 次`,
-            ]),
-          },
-        ],
-        'info',
-      ),
-    )
+    console.log(renderDeploymentStart(
+      `${displayName} · ${port === 21 ? host : `${host}:${port}`}`,
+      normalizedAlias ? `${normalizedUploadPath} · ${normalizedAlias}` : normalizedUploadPath,
+      totalFiles, outDir, [
+        `并发 ${concurrency}`,
+        singleBack ? `备份 ${singleBackFiles.join(', ')}` : '按需完整备份',
+        `最多尝试 ${maxRetries} 次`,
+      ],
+    ))
 
     const connectConfig: FtpConnectConfig = { host, port, user, password, secure, secureOptions }
     const preflightClient = new Client()
@@ -565,144 +369,59 @@ export const deployFtp = async (option: DeployFtpOption): Promise<DeployFtpResul
         group: '前置操作',
       })
 
-      const listRemoteStartedAt = Date.now()
-      const fileList = await preflightClient.list()
-      debugEntries.push({
-        label: '读取远端文件',
-        durationMs: Date.now() - listRemoteStartedAt,
-        detail: `${fileList.length} 个`,
-        group: '前置操作',
-      })
-      let backupSummary: BackupSummary | null = null
-
-      if (fileList.length) {
-        if (singleBack) {
+      if (singleBack || !autoUpload) {
+        const listRemoteStartedAt = Date.now()
+        const fileList = await preflightClient.list()
+        debugEntries.push({
+          label: '读取远端文件',
+          durationMs: Date.now() - listRemoteStartedAt,
+          detail: `${fileList.length} 个`,
+          group: '前置操作',
+        })
+        const shouldBackup = fileList.length > 0 && (singleBack || (await select({
+          message: `是否备份 ${displayName} 的远程文件`,
+          choices: ['否', '是'],
+          default: '否',
+        })) === '是')
+        if (shouldBackup) {
           const backupStartedAt = Date.now()
-          backupSummary = await createSingleBackup(
-            preflightClient,
-            normalizedUploadPath,
-            normalizedAlias,
-            singleBackFiles,
-            showBackFile,
-            reporter,
-            fileList,
-          )
+          const summary = singleBack
+            ? await createSingleBackup(preflightClient, normalizedUploadPath, normalizedAlias, singleBackFiles, showBackFile, reporter, fileList)
+            : await createBackupFile(preflightClient, normalizedUploadPath, normalizedAlias, showBackFile, reporter)
           debugEntries.push({
             label: '执行备份',
             durationMs: Date.now() - backupStartedAt,
-            detail: backupSummary ? `${backupSummary.items.length} 个备份文件` : '未生成备份',
+            detail: summary ? `${summary.items.length} 个备份文件` : '未生成备份',
             group: '前置操作',
           })
-        } else if (!autoUpload) {
-          const shouldBackup = await select({
-            message: `是否备份 ${displayName} 的远程文件`,
-            choices: ['否', '是'],
-            default: '否',
+          if (summary) console.log(renderBackupPanel(summary))
+        } else if (debug) {
+          debugEntries.push({
+            label: '执行备份',
+            durationMs: 0,
+            detail: fileList.length > 0 ? '手动跳过' : '远端为空，跳过',
+            group: '前置操作',
           })
-
-          if (shouldBackup === '是') {
-            const backupStartedAt = Date.now()
-            backupSummary = await createBackupFile(
-              preflightClient,
-              normalizedUploadPath,
-              normalizedAlias,
-              showBackFile,
-              reporter,
-            )
-            debugEntries.push({
-              label: '执行备份',
-              durationMs: Date.now() - backupStartedAt,
-              detail: backupSummary ? `${backupSummary.items.length} 个备份文件` : '未生成备份',
-              group: '前置操作',
-            })
-          } else if (debug) {
-            debugEntries.push({
-              label: '执行备份',
-              durationMs: 0,
-              detail: '手动跳过',
-              group: '前置操作',
-            })
-          }
         }
-      } else if (debug) {
-        debugEntries.push({
-          label: '执行备份',
-          durationMs: 0,
-          detail: '远端为空，跳过',
-          group: '前置操作',
-        })
-      }
-
-      if (backupSummary) {
-        console.log(renderBackupPanel(backupSummary))
       }
 
       const uploadExecution = await uploadFilesInBatches({
         connectConfig,
         files: allFiles,
         targetDir: normalizedUploadPath,
-        windowSize: concurrency,
-        reusableClient: { client: preflightClient },
+        preflightClient,
       })
       const { results, debugEntries: uploadDebugEntries } = uploadExecution
       if (debug) {
         debugEntries.push(...uploadDebugEntries)
       }
 
-      const successCount = results.filter((r) => r.success).length
-      const failedCount = results.length - successCount
+      const totals = uploadTotals(results)
       const durationSeconds = (Date.now() - startTime) / 1000
-      const uploadedBytes = results.reduce((sum, result) => (result.success ? sum + result.size : sum), 0)
-      const retryCount = results.reduce((sum, result) => sum + result.retries, 0)
-      const avgSpeed = durationSeconds > 0 ? uploadedBytes / durationSeconds : 0
       const accessUrl = normalizedAlias ? resolveDisplayUrl(normalizedAlias, normalizedUploadPath) : ''
-
-      const resultRows: TerminalRow[] = [
-        {
-          label: '结果:',
-          value:
-            failedCount === 0 ?
-              chalk.green(`${successCount}/${results.length} 全部成功`)
-            : chalk.yellow(`成功 ${successCount} 个，失败 ${failedCount} 个`),
-        },
-        {
-          label: '统计:',
-          value: renderInlineStats([
-            `${retryCount} 次重试`,
-            formatBytes(uploadedBytes),
-            `平均速度 ${formatBytes(avgSpeed)}/s`,
-            formatDuration(durationSeconds),
-          ]),
-        },
-      ]
-      if (accessUrl) {
-        resultRows.push({ label: '访问:', value: chalk.cyan(accessUrl), preserveValue: true })
-      }
-
-      if (failedCount > 0) {
-        const failedItems = results.filter((result) => !result.success).slice(0, 2)
-        resultRows.push(
-          ...failedItems.map((item, index) => ({
-            label: `失败 ${index + 1}:`,
-            value: chalk.red(`${item.name} · ${item.error?.message || 'unknown error'}`),
-            preserveValue: true,
-          })),
-        )
-        if (failedCount > failedItems.length) {
-          resultRows.push({
-            label: '其余:',
-            value: chalk.gray(`还有 ${failedCount - failedItems.length} 个失败项未展开`),
-          })
-        }
-      }
-
-      console.log(
-        renderPanel(
-          failedCount === 0 ? `${getPanelDot('success')} 部署完成` : `${getPanelDot('warning')} 部署完成`,
-          resultRows,
-          failedCount === 0 ? 'success' : 'warning',
-        ),
-      )
+      console.log(renderDeploymentResult(results, totals, durationSeconds,
+        accessUrl ? { label: '访问', value: chalk.cyan(accessUrl), preserveValue: true } : undefined,
+      ))
 
       if (showUploadedFiles) {
         printUploadedFiles(results)
@@ -716,7 +435,7 @@ export const deployFtp = async (option: DeployFtpOption): Promise<DeployFtpResul
         console.log(renderDebugPanel(debugEntries))
       }
 
-      return { name: resultName, totalFiles: results.length, failedCount }
+      return { name: resultName, totalFiles: results.length, failedCount: totals.failedCount }
     } catch (error) {
       if (preflightSpinner) preflightSpinner.stop()
 
@@ -739,76 +458,38 @@ export const deployFtp = async (option: DeployFtpOption): Promise<DeployFtpResul
     }
   }
 
-  const deployToFtp = async (): Promise<DeployTargetResult[]> => {
+  const selectFtpConfigs = async (): Promise<ValidFtpConfig[]> => {
     if (!autoUpload) {
       console.log()
-      const ftpUploadChoice = await select({
-        message: '是否上传FTP',
-        choices: ['是', '否'],
-        default: '是',
-      })
-      if (ftpUploadChoice === '否') return []
+      const answer = await select({ message: '是否上传FTP', choices: ['是', '否'], default: '是' })
+      if (answer === '否') return []
     }
-
-    let selectedConfigs: FtpConfig[] = []
-
-    if (isMultiFtp) {
-      if (defaultFtp) {
-        const defaultConfig = ftpConfigs.find((ftp) => ftp.name === defaultFtp)
-        if (defaultConfig && validateFtpConfig(defaultConfig)) {
-          console.log(chalk.blue(`使用默认FTP配置: ${defaultFtp}`))
-          selectedConfigs = [defaultConfig]
-        } else if (defaultConfig) {
-          console.log(chalk.yellow(`⚠ 默认FTP配置 "${defaultFtp}" 缺少必需参数，将进行手动选择`))
-        }
-      }
-
-      if (selectedConfigs.length === 0) {
-        const validConfigs = ftpConfigs.filter(validateFtpConfig)
-        const invalidConfigs = ftpConfigs.filter((config) => !validateFtpConfig(config))
-
-        if (invalidConfigs.length > 0) {
-          console.log(chalk.yellow('\n以下FTP配置缺少必需参数，已从选择列表中排除:'))
-          invalidConfigs.forEach((config) => {
-            const missing = []
-            if (!config.host) missing.push('host')
-            if (!config.user) missing.push('user')
-            if (!config.password) missing.push('password')
-            console.log(chalk.yellow(`  - ${config.name || '未命名'}: 缺少 ${missing.join(', ')}`))
-          })
-          console.log()
-        }
-
-        if (validConfigs.length === 0) {
-          console.error(chalk.red('❌ 没有可用的有效FTP配置'))
-          return []
-        }
-
-        if (autoUpload) {
-          selectedConfigs = validConfigs
-        } else selectedConfigs = (await checkbox({
-          message: '选择要上传的FTP服务器（可多选）',
-          choices: validConfigs.map((ftp) => ({
-            name: ftp.name || ftp.host || '未命名FTP',
-            value: ftp,
-          })),
-          required: true,
-        })) as FtpConfig[]
-      }
-    } else {
-      const singleConfig = ftpConfigs[0] as FtpConfig
-      if (validateFtpConfig(singleConfig)) {
-        selectedConfigs = [{ ...singleConfig, name: singleConfig.name || singleConfig.host }]
-      } else {
-        const missing = []
-        if (!singleConfig?.host) missing.push('host')
-        if (!singleConfig?.user) missing.push('user')
-        if (!singleConfig?.password) missing.push('password')
-        console.error(chalk.red(`❌ FTP配置缺少必需参数: ${missing.join(', ')}`))
-        return []
-      }
+    if (!isMultiFtp) return validConfigs
+    if (validDefault) {
+      console.log(chalk.blue(`使用默认FTP配置: ${defaultFtp}`))
+      return [validDefault]
     }
+    if (defaultConfig) {
+      console.log(chalk.yellow(`⚠ 默认FTP配置 "${defaultFtp}" 缺少必需参数，将进行手动选择`))
+    }
+    const invalidConfigs = ftpConfigs.filter((config) => !validateFtpConfig(config))
+    if (invalidConfigs.length > 0) {
+      console.log(chalk.yellow('\n以下FTP配置缺少必需参数，已从选择列表中排除:'))
+      for (const config of invalidConfigs) {
+        const missing = (['host', 'user', 'password'] as const).filter((key) => !config[key])
+        console.log(chalk.yellow(`  - ${config.name || '未命名'}: 缺少 ${missing.join(', ')}`))
+      }
+      console.log()
+    }
+    return autoUpload ? validConfigs : checkbox({
+      message: '选择要上传的FTP服务器（可多选）',
+      choices: validConfigs.map((ftp) => ({ name: ftp.name || ftp.host, value: ftp })),
+      required: true,
+    })
+  }
 
+  const deployToFtp = async (): Promise<DeployTargetResult[]> => {
+    const selectedConfigs = await selectFtpConfigs()
     const deployResults: DeployTargetResult[] = []
 
     for (const ftpConfig of selectedConfigs) {

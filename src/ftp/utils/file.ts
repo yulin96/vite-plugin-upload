@@ -8,17 +8,15 @@ import type { TempDir } from '../types'
 import { normalizeSlash } from './path'
 
 export function getAllFiles(dirPath: string, arrayOfFiles: string[] = [], relativePath = '') {
-  const files = fs.readdirSync(dirPath)
-
-  files.forEach((file) => {
-    const fullPath = path.join(dirPath, file)
-    const relPath = path.join(relativePath, file)
-    if (fs.statSync(fullPath).isDirectory()) {
+  for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+    const fullPath = path.join(dirPath, entry.name)
+    const relPath = path.join(relativePath, entry.name)
+    if (entry.isDirectory() || (entry.isSymbolicLink() && fs.statSync(fullPath).isDirectory())) {
       getAllFiles(fullPath, arrayOfFiles, relPath)
     } else {
       arrayOfFiles.push(normalizeSlash(relPath))
     }
-  })
+  }
 
   return arrayOfFiles
 }

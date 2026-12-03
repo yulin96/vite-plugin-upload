@@ -7,7 +7,7 @@ import type { TerminalReporter, TerminalSpinner } from '../shared/terminal-repor
 import type { BackupSummary } from './types'
 import { createTempDir, createZipFile } from './utils/file'
 import { normalizeRemotePath, normalizeSelectionPath, resolveDisplayUrl } from './utils/path'
-import { getPanelDot, renderPanel } from './utils/output'
+import { getPanelDot, renderPanel } from '../shared/terminal'
 
 const backupArchivePattern = /^backup_\d{8}_\d{6}\.zip$/i
 

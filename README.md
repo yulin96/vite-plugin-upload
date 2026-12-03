@@ -206,6 +206,7 @@ deploy-oss --config deploy-oss.config.mjs
 - FTP supports multiple upload paths and multiple FTP server configs.
 - FTP can back up remote files before uploading.
 - With FTP `autoUpload: true`, multiple valid servers require `defaultFtp`. A single valid server is selected automatically; full backup is skipped unless selected-file backup is explicitly enabled with `singleBack`.
+- FTP with `autoUpload: true` and `singleBack: false` uploads without a remote directory listing.
 - Missing selected backup files are skipped. A listing, download or backup upload error stops that target before application files are overwritten, including when `failOnError: false` returns a failed result.
 - FTP scans and prepares local files once per deployment and reuses them for every target. Keep the output directory unchanged during deployment.
 - FTP and OSS upload resources first, then HTML only if all resources succeeded; OSS uploads its manifest last. This ordering reduces partial-release risks but is not a complete atomic remote deployment.
@@ -219,6 +220,7 @@ deploy-oss --config deploy-oss.config.mjs
 - `deployOss()` results and upload statistics include the manifest upload when a manifest is enabled.
 - OSS `manifest: { run: './index.html' }` writes a runnable entry to the manifest. `run` supports `string` or `string[]`.
 - OSS `configBase` changes Vite output paths and manifest URLs.
+- Query parameters and fragments in OSS `configBase` are appended after the file path in manifest URLs. Vite uses the base address without the query or fragment for built assets.
 - The package only supports ESM import syntax.
 
 ## Local Test Methods
@@ -245,6 +247,8 @@ local filesystem workflows with mocked OSS/FTP clients (no remote uploads).
 - `pnpm test:unit`: run source-adjacent unit tests.
 - `pnpm test:integration`: run integration tests.
 - `pnpm typecheck`: check production code, tests, and Vitest configuration.
+
+The suite includes generated regression tests and validates the built package entry points. See [HANDOFF.MD](HANDOFF.MD) for the FTP benchmark and the behavior audit.
 
 Playground build checks without upload:
 

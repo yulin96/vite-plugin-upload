@@ -1,11 +1,12 @@
 import chalk from 'chalk'
+import fc from 'fast-check'
 import type OSS from 'ali-oss'
 import { stripVTControlCharacters } from 'node:util'
 import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { deployOss } from '../src/oss/deploy'
-import { createUploadFixture, deferred } from './helpers/upload'
+import { createUploadFixture, deferred, uploadPathFor } from './helpers/upload'
 
 const ossMock = vi.hoisted(() => ({
   put: vi.fn(),
@@ -195,29 +196,32 @@ test('includes a successful OSS manifest in results and upload statistics', asyn
   expect(result.uploadedBytes).toBe(1 + manifestSize)
 })
 
-test('encodes each OSS manifest URL path segment', async () => {
+const baseSuffixes = ['', '?channel=preview&next=https://example.com/a//b/#release/']
+test.each(baseSuffixes)('encodes each OSS manifest URL path segment, with base suffix %j', async (suffix) => {
   const outDir = createUploadFixture().outDir
-  writeFileSync(join(outDir, 'a#b?.js'), 'a')
+  const hashFile = process.platform === 'win32' ? 'a#b.js' : 'a#b?.js'
+  writeFileSync(join(outDir, hashFile), 'a')
   writeFileSync(join(outDir, 'a%20b.js'), 'b')
 
   ossMock.put.mockResolvedValue({ res: { status: 200 } })
 
-  await deployOss({
+  const result = await deployOss({
     ...deploymentOptions,
     outDir,
-    configBase: 'https://cdn.example.com/assets/',
+    configBase: `https://cdn.example.com/assets/${suffix}`,
     manifest: true,
     retryTimes: 1,
     fancy: false,
   })
+  expect(result.manifestUrl).toBe(`https://cdn.example.com/assets/oss-manifest.json${suffix}`)
 
   const manifest = JSON.parse(readFileSync(join(outDir, 'oss-manifest.json'), 'utf8')) as {
     files: Array<{ file: string; url: string }>
   }
   expect(manifest.files).toEqual(
     expect.arrayContaining([
-      expect.objectContaining({ file: 'a#b?.js', url: 'https://cdn.example.com/assets/a%23b%3F.js' }),
-      expect.objectContaining({ file: 'a%20b.js', url: 'https://cdn.example.com/assets/a%2520b.js' }),
+      expect.objectContaining({ file: hashFile, url: `https://cdn.example.com/assets/${encodeURIComponent(hashFile)}${suffix}` }),
+      expect.objectContaining({ file: 'a%20b.js', url: `https://cdn.example.com/assets/a%2520b.js${suffix}` }),
     ]),
   )
 })
@@ -246,7 +250,7 @@ test.each(['../outside.json', 'nested/../../outside.json', '/tmp/outside.json', 
 
 test('rejects a missing OSS outDir by default and returns failure when failOnError is disabled', async () => {
   const parentDir = createUploadFixture().outDir
-  const outDir = join(parentDir, 'missing')
+  const outDir = uploadPathFor(parentDir, 'missing')
   const option = {
     ...deploymentOptions,
     outDir,
@@ -305,10 +309,10 @@ test('uses multipart upload at the threshold and preserves upload headers', asyn
   ossMock.multipartUpload.mockResolvedValue({ res: { status: 200 } })
   const result = await deployOss({ ...deploymentOptions, outDir, multipartThreshold: 4, concurrency: 8, overwrite: false, noCache: true })
   expect(result).toMatchObject({ success: true, uploadedBytes: 5, retryCount: 0 })
-  expect(ossMock.put).toHaveBeenCalledExactlyOnceWith('assets/small.js', join(outDir, 'small.js'), expect.objectContaining({
+  expect(ossMock.put).toHaveBeenCalledExactlyOnceWith('assets/small.js', uploadPathFor(outDir, 'small.js'), expect.objectContaining({
     headers: expect.objectContaining({ 'Cache-Control': 'no-cache', 'x-oss-forbid-overwrite': 'true' }),
   }))
-  expect(ossMock.multipartUpload).toHaveBeenCalledExactlyOnceWith('assets/large.js', join(outDir, 'large.js'), expect.objectContaining({ parallel: 4 }))
+  expect(ossMock.multipartUpload).toHaveBeenCalledExactlyOnceWith('assets/large.js', uploadPathFor(outDir, 'large.js'), expect.objectContaining({ parallel: 4 }))
 })
 
 test('retries a failed upload and counts the successful bytes only once', async () => {
@@ -351,11 +355,23 @@ test('uploads HTML and retains sources when manifest overrides skip and autoDele
   expect(ossMock.put.mock.calls[1]?.[2]).toMatchObject({ headers: { 'Cache-Control': 'no-cache, no-store, must-revalidate' } })
 })
 
-test.each(['file', 'parent'] as const)('rejects manifest symlink escape through %s without overwriting external content', async (kind) => {
+test.for(['file', 'parent'] as const)('rejects manifest symlink escape through %s without overwriting external content', async (kind, { skip }) => {
   const { outDir } = createUploadFixture({ 'a.js': 'a' })
   const { outDir: externalDir } = createUploadFixture({ 'manifest.json': 'external original' })
   const fileName = kind === 'file' ? 'manifest.json' : '.metadata/manifest.json'
-  symlinkSync(kind === 'file' ? join(externalDir, 'manifest.json') : externalDir, join(outDir, kind === 'file' ? fileName : '.metadata'))
+  try {
+    symlinkSync(
+      kind === 'file' ? join(externalDir, 'manifest.json') : externalDir,
+      join(outDir, kind === 'file' ? fileName : '.metadata'),
+      kind === 'file' ? 'file' : 'junction',
+    )
+  } catch (error) {
+    if (process.platform === 'win32' && kind === 'file' && (error as NodeJS.ErrnoException).code === 'EPERM') {
+      skip(true, 'Windows requires symlink permission for file links')
+      return
+    }
+    throw error
+  }
   ossMock.put.mockResolvedValue({ res: { status: 200 } })
   await expect(deployOss({ ...deploymentOptions, outDir, manifest: { fileName } })).rejects.toThrow(/symbolic link|inside outDir/)
   expect(readFileSync(join(externalDir, 'manifest.json'), 'utf8')).toBe('external original')
@@ -367,7 +383,7 @@ test('uploads filenames with surrounding whitespace without changing their ident
   ossMock.put.mockResolvedValue({ res: { status: 200 } })
   const result = await deployOss({ ...deploymentOptions, outDir, manifest: true })
   expect(result.success).toBe(true)
-  expect(ossMock.put).toHaveBeenCalledWith('assets/ only.js ', join(outDir, ' only.js '), expect.any(Object))
+  expect(ossMock.put).toHaveBeenCalledWith('assets/ only.js ', uploadPathFor(outDir, ' only.js '), expect.any(Object))
   const manifest = JSON.parse(readFileSync(join(outDir, 'oss-manifest.json'), 'utf8'))
   expect(manifest.files).toEqual([{ file: ' only.js ', key: 'assets/ only.js ', url: 'assets/ only.js ', md5: '900150983cd24fb0d6963f7d28e17f72' }])
 })
@@ -447,7 +463,7 @@ test('configures multipart part size and parallelism independently of file concu
   const { outDir } = createUploadFixture({ 'large.bin': 'abcdefgh' })
   const result = await deployOss({ ...deploymentOptions, outDir, multipartThreshold: 4, concurrency: 8, partSize: 4 * 1024 * 1024, multipartConcurrency: 2 })
   expect(result).toMatchObject({ success: true, uploadedBytes: 8 })
-  expect(ossMock.multipartUpload).toHaveBeenCalledExactlyOnceWith('assets/large.bin', join(outDir, 'large.bin'), expect.objectContaining({ partSize: 4 * 1024 * 1024, parallel: 2 }))
+  expect(ossMock.multipartUpload).toHaveBeenCalledExactlyOnceWith('assets/large.bin', uploadPathFor(outDir, 'large.bin'), expect.objectContaining({ partSize: 4 * 1024 * 1024, parallel: 2 }))
 })
 
 test.each([{ partSize: 102399 }, { partSize: 102400.5 }, { multipartConcurrency: 0 }, { multipartConcurrency: 1.5 }])(
@@ -474,4 +490,84 @@ test('discards a checkpoint whose upload ID no longer exists', async () => {
   expect(result.success).toBe(true)
   expect(ossMock.multipartUpload).toHaveBeenCalledTimes(2)
   expect(ossMock.multipartUpload.mock.calls[1]?.[2]?.checkpoint).toBeUndefined()
+})
+
+test('OSS results conserve bytes and manifest publishes only after all assets succeed', async () => {
+  vi.spyOn(console, 'warn').mockImplementation(() => {})
+  await fc.assert(fc.asyncProperty(
+    fc.array(fc.record({ size: fc.integer({ min: 0, max: 64 }), success: fc.boolean() }), { minLength: 1, maxLength: 6 }),
+    fc.boolean(),
+    fc.boolean(),
+    async (assets, manifestSucceeds, failOnError) => {
+      vi.mocked(console.log).mockClear()
+      ossMock.put.mockClear()
+      const assetFiles = assets.map((asset, index) => ({ ...asset, file: `a${index}.js` }))
+      const { outDir } = createUploadFixture(Object.fromEntries(assetFiles.map(({ file, size }) => [file, Buffer.alloc(size)])))
+      const manifestFile = 'data/oss-manifest.json'
+      const configBase = 'https://cdn.example.com/events/2026/releases/production/assets/'
+      const allAssetsSucceeded = assets.every(({ success }) => success)
+      ossMock.put.mockImplementation(async (key: string) => {
+        const asset = assetFiles.find(({ file }) => key === `assets/${file}`)
+        return { res: { status: (asset?.success ?? manifestSucceeds) ? 200 : 500 } }
+      })
+
+      const deployment = deployOss({
+        ...deploymentOptions, outDir, failOnError, configBase, manifest: { fileName: manifestFile }, autoDelete: true,
+      })
+      if (failOnError && !(allAssetsSucceeded && manifestSucceeds)) {
+        await expect(deployment).rejects.toThrow(/Failed to upload|Upload failed with status/)
+      } else {
+        const result = await deployment
+        const manifestBytes = allAssetsSucceeded && manifestSucceeds ? readFileSync(join(outDir, manifestFile)).length : 0
+        expect(result).toMatchObject({
+          success: allAssetsSucceeded && manifestSucceeds,
+          uploadedBytes: assetFiles.filter(({ success }) => success).reduce((sum, { size }) => sum + size, manifestBytes),
+          retryCount: 0,
+        })
+        expect(result.results.map(({ relativeFilePath, success }) => [relativeFilePath, success]).sort())
+          .toEqual([
+            ...assetFiles.map(({ file, success }) => [file, success]),
+            ...(allAssetsSucceeded ? [[manifestFile, manifestSucceeds]] : []),
+          ].sort())
+      }
+      const keys = ossMock.put.mock.calls.map(([key]) => key)
+      expect(keys.slice(0, assets.length).sort()).toEqual(assetFiles.map(({ file }) => `assets/${file}`).sort())
+      expect(keys.slice(assets.length)).toEqual(allAssetsSucceeded ? [`assets/${manifestFile}`] : [])
+      expect(existsSync(join(outDir, manifestFile))).toBe(allAssetsSucceeded)
+      for (const { file } of assetFiles) expect(existsSync(join(outDir, file))).toBe(true)
+      const output = stripVTControlCharacters(vi.mocked(console.log).mock.calls.flat().join('\n'))
+      if (allAssetsSucceeded && manifestSucceeds) {
+        expect(output).toContain(`${configBase}${manifestFile}`)
+      }
+      if (!allAssetsSucceeded) {
+        const failed = assets.filter(({ success }) => !success).length
+        expect(output).toContain(`成功 ${assets.length - failed}/${assets.length}，失败 ${failed}`)
+        expect(output).not.toContain('所有文件上传完成')
+      }
+    },
+  ), { numRuns: 40 })
+})
+
+test('OSS cleanup obeys the switch and leaves the root and skipped files intact', async () => {
+  await fc.assert(fc.asyncProperty(
+    fc.boolean(),
+    fc.array(fc.constantFrom('Thumbs.db', '.DS_Store'), { minLength: 1, maxLength: 5 }),
+    async (autoDelete, metadataNames) => {
+      const files: Record<string, string> = {}
+      metadataNames.forEach((name, i) => {
+        files[`remove-${i}/asset.js`] = 'upload me'
+        files[`remove-${i}/${name}`] = 'metadata'
+        files[`keep-${i}/export-${name}`] = 'user file'
+      })
+      const { outDir } = createUploadFixture(files)
+      expect((await deployOss({
+        ...deploymentOptions, outDir, autoDelete, skip: ['**/Thumbs.db', '**/export-*'],
+      })).success).toBe(true)
+      expect(existsSync(outDir)).toBe(true)
+      for (const [i, name] of metadataNames.entries()) {
+        expect(existsSync(join(outDir, `remove-${i}`))).toBe(!autoDelete)
+        expect(readFileSync(join(outDir, `keep-${i}/export-${name}`), 'utf8')).toBe('user file')
+      }
+    },
+  ), { numRuns: 30 })
 })

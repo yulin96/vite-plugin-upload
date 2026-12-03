@@ -1,11 +1,10 @@
-import { resolve } from 'node:path'
-import type { Plugin, ResolvedConfig } from 'vite'
+import type { Plugin } from 'vite'
+import { createDeployPlugin } from '../shared/deploy-plugin'
 import { deployOss } from './deploy'
 import type { DeployOssOption, DeployOssResult, vitePluginDeployOssOption } from './types'
 import {
   ensureTrailingSlash,
-  normalizeSlash,
-  normalizeUrlLikeBase,
+  normalizeOssUrlBase,
   resolveManifestFileName,
   resolveRemoteManifestUrl,
 } from './utils/path'
@@ -23,7 +22,7 @@ const injectManifestMeta = (html: string, manifestUrl: string): string => {
   const meta = `<meta name="vite-plugin-upload-manifest" content="${escapeHtmlAttribute(manifestUrl)}">`
   return html.replace(
     /(<head\b[^>]*>)[ \t]*(?:\r?\n)?/i,
-    `$1${newline}${metaIndent}${meta}${newline}${newline}`,
+    (_match, headTag: string) => `${headTag}${newline}${metaIndent}${meta}${newline}${newline}`,
   )
 }
 
@@ -45,58 +44,29 @@ export default function vitePluginDeployOss(
 ): Plugin {
   const { open = false, configBase, alias, manifest, uploadDir } = option || {}
 
-  let buildFailed = false
-  let upload = false
-  let outDir = normalizeSlash(resolve('dist'))
-  let resolvedConfig: ResolvedConfig | null = null
-  const normalizedConfigBase = configBase ? ensureTrailingSlash(normalizeUrlLikeBase(configBase)) : undefined
-  const normalizedAlias = alias ? normalizeUrlLikeBase(alias) : undefined
+  const [basePath] = normalizeOssUrlBase(configBase ?? '')
+  const viteBase = ensureTrailingSlash(basePath)
   const manifestFileName = open ? resolveManifestFileName(manifest) : null
   const manifestUrl =
     manifestFileName ?
-      resolveRemoteManifestUrl(manifestFileName, uploadDir, normalizedConfigBase, normalizedAlias)
+      resolveRemoteManifestUrl(manifestFileName, uploadDir, configBase, alias)
     : null
 
+  const { plugin, isEnabled } = createDeployPlugin(
+    'vite-plugin-deploy-oss',
+    open,
+    async (outDir) => {
+      const result = await deployOss({ ...option, outDir })
+      await onDeployed?.(result)
+    },
+    (config) => { config.base = viteBase || config.base },
+  )
   return {
-    name: 'vite-plugin-deploy-oss',
-    apply: 'build',
-    enforce: 'post',
-    buildStart() {
-      buildFailed = false
-    },
-    buildEnd(error) {
-      if (error) buildFailed = true
-    },
-    config(config) {
-      if (!open || buildFailed) return
-
-      upload = true
-      config.base = normalizedConfigBase || config.base
-      return config
-    },
-    configResolved(config) {
-      resolvedConfig = config
-      outDir = normalizeSlash(resolve(config.root, config.build.outDir))
-    },
+    ...plugin,
     transformIndexHtml: {
       order: 'post',
       handler(html) {
-        if (!upload || buildFailed || !manifestUrl) return
-        return injectManifestMeta(html, manifestUrl)
-      },
-    },
-    closeBundle: {
-      sequential: true,
-      order: 'post',
-      async handler() {
-        if (!open || !upload || buildFailed || !resolvedConfig) return
-
-        const result = await deployOss({
-          ...option,
-          configBase: normalizedConfigBase,
-          outDir,
-        })
-        await onDeployed?.(result)
+        if (isEnabled() && manifestUrl) return injectManifestMeta(html, manifestUrl)
       },
     },
   }

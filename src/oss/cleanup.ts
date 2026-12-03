@@ -1,7 +1,7 @@
 import { unlink } from 'node:fs/promises'
 import type { DeployOssResult } from './types'
 import { removeEmptyDirectories } from './utils/file'
-import { getLogSymbol } from './utils/terminal'
+import { getLogSymbol } from '../shared/terminal'
 
 export const cleanupOssUploads = async (deployment: DeployOssResult): Promise<void> => {
   for (const result of deployment.results) {

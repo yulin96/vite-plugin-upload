@@ -1,8 +1,9 @@
+import fc from 'fast-check'
 import fs from 'node:fs'
 import { join } from 'node:path'
 import { beforeEach, expect, test, vi } from 'vitest'
 import { deployFtp } from '../src/ftp/deploy'
-import { createUploadFixture, deferred } from './helpers/upload'
+import { createUploadFixture, deferred, uploadPathFor } from './helpers/upload'
 
 const ftpMock = vi.hoisted(() => ({
   access: vi.fn(), ensureDir: vi.fn(), cd: vi.fn(), list: vi.fn(), uploadFrom: vi.fn(), downloadTo: vi.fn(), close: vi.fn(),
@@ -56,7 +57,7 @@ test('deduplicates normalized targets and scans local files once across targets'
   const result = await deployFtp({ ...deploymentOptions, outDir, uploadPath: ['/assets/', 'assets', '/other'] })
   expect(result).toMatchObject({ success: true, totalFiles: 2, failedCount: 0 })
   expect(result.targets.map((target) => target.name)).toEqual(['example.com /assets', 'example.com /other'])
-  expect(ftpMock.uploadFrom.mock.calls).toEqual([[join(outDir, 'nested/a.js'), 'a.js'], [join(outDir, 'nested/a.js'), 'a.js']])
+  expect(ftpMock.uploadFrom.mock.calls).toEqual([[uploadPathFor(outDir, 'nested/a.js'), 'a.js'], [uploadPathFor(outDir, 'nested/a.js'), 'a.js']])
   expect(ftpMock.ensureDir).toHaveBeenCalledWith('/assets')
   expect(ftpMock.ensureDir).toHaveBeenCalledWith('/other')
   expect(ftpMock.ensureDir).toHaveBeenCalledWith('nested')
@@ -103,7 +104,7 @@ test('autoUpload does not prompt for backups when remote files exist', async () 
   expect((await deployFtp({ ...deploymentOptions, outDir })).success).toBe(true)
   expect(ftpMock.select).not.toHaveBeenCalled()
   expect(ftpMock.checkbox).not.toHaveBeenCalled()
-  expect(ftpMock.uploadFrom).toHaveBeenCalledExactlyOnceWith(join(outDir, 'index.html'), 'index.html')
+  expect(ftpMock.uploadFrom).toHaveBeenCalledExactlyOnceWith(uploadPathFor(outDir, 'index.html'), 'index.html')
 })
 
 test.each([true, false])('backup failures prevent overwriting application files with failOnError=%s', async (failOnError) => {
@@ -144,7 +145,7 @@ test.each([true, false])('does not publish HTML when an asset fails with failOnE
   const deployment = deployFtp({ ...deploymentOptions, outDir, failOnError })
   if (failOnError) await expect(deployment).rejects.toThrow('Failed to deploy')
   else expect((await deployment).success).toBe(false)
-  expect(ftpMock.uploadFrom.mock.calls).toEqual([[join(outDir, 'a.js'), 'a.js']])
+  expect(ftpMock.uploadFrom.mock.calls).toEqual([[uploadPathFor(outDir, 'a.js'), 'a.js']])
 })
 
 test('bounds concurrency per connection and publishes HTML only after all assets finish', async () => {
@@ -169,7 +170,43 @@ test('bounds concurrency per connection and publishes HTML only after all assets
   } finally { release.resolve() }
   expect(await deployment).toMatchObject({ success: true, totalFiles: 4, failedCount: 0 })
   expect(peak).toBe(2)
-  expect(ftpMock.uploadFrom.mock.calls.at(-1)).toEqual([join(outDir, 'index.html'), 'index.html'])
+  expect(ftpMock.uploadFrom.mock.calls.at(-1)).toEqual([uploadPathFor(outDir, 'index.html'), 'index.html'])
   expect(ftpMock.uploadFrom.mock.calls.map(([, name]) => name).sort()).toEqual(['a.js', 'b.js', 'c.js', 'index.html'])
   expect(ftpMock.close).toHaveBeenCalledTimes(2)
+})
+
+test('every FTP connection receives the configured FTPS mode and TLS options', async () => {
+  await fc.assert(fc.asyncProperty(
+    fc.constantFrom<boolean | 'implicit' | undefined>(false, true, 'implicit', undefined),
+    fc.integer({ min: 1, max: 5 }),
+    async (secure, concurrency) => {
+      ftpMock.access.mockClear()
+      const { outDir } = createUploadFixture(Object.fromEntries(
+        Array.from({ length: concurrency }, (_, index) => [`${index}.js`, 'asset']),
+      ))
+      const secureOptions = { servername: 'example.com' }
+      const result = await deployFtp({ ...deploymentOptions, outDir, secure, secureOptions, concurrency })
+      expect(result).toMatchObject({ success: true, totalFiles: concurrency })
+      expect(ftpMock.access).toHaveBeenCalledTimes(concurrency)
+      for (const [options] of ftpMock.access.mock.calls) {
+        expect(options.secure).toBe(secure ?? false)
+        expect(options.secureOptions).toBe(secureOptions)
+      }
+    },
+  ), { numRuns: 25 })
+})
+
+test.each([
+  { autoUpload: true, singleBack: false, lists: false },
+  { autoUpload: true, singleBack: true, lists: true },
+  { autoUpload: false, singleBack: false, lists: true },
+  { autoUpload: false, singleBack: true, lists: true },
+])('requires a directory listing only when backup is possible ($autoUpload, $singleBack)', async ({ autoUpload, singleBack, lists }) => {
+  const { outDir } = createUploadFixture({ 'index.html': 'asset' })
+  ftpMock.select.mockResolvedValueOnce('是')
+  ftpMock.list.mockRejectedValue(new Error('listing unavailable'))
+  const result = await deployFtp({ ...deploymentOptions, outDir, autoUpload, singleBack, failOnError: false })
+  expect(result.success).toBe(!lists)
+  expect(ftpMock.list).toHaveBeenCalledTimes(lists ? 1 : 0)
+  expect(ftpMock.uploadFrom).toHaveBeenCalledTimes(lists ? 0 : 1)
 })

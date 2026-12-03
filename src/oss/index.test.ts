@@ -1,3 +1,4 @@
+import fc from 'fast-check'
 import { resolve } from 'node:path'
 import type { Plugin } from 'vite'
 import { expect, test, vi } from 'vitest'
@@ -83,13 +84,43 @@ function hook<T extends (...args: never[]) => unknown>(value: T | { handler: T }
   return typeof value === 'function' ? value : value.handler
 }
 
+test('configBase appends the manifest to the path and preserves the query in the HTML', () => {
+  fc.assert(fc.property(
+    fc.array(fc.constantFrom('project', 'assets', 'event%20photos'), { maxLength: 3 }),
+    fc.boolean(),
+    fc.constantFrom('manifest.json', '发布 清单.json', 'release%20manifest.json'),
+    fc.array(fc.tuple(
+      fc.constantFrom('tag', 'next', 'token'),
+      fc.constantFrom('preview', 'a%2Fb', 'https://example.com/a//b/', '$1', 'x+y'),
+    ), { minLength: 1, maxLength: 4 }),
+    fc.constantFrom('', '#preview/'),
+    (directories, trailingSlash, fileName, params, fragment) => {
+      const basePath = ['https://cdn.example.com', ...directories].join('/')
+      const query = params.map(([key, value]) => `${key}=${value}`).join('&')
+      for (const suffix of ['', `?${query}${fragment}`]) {
+        const plugin = vitePluginDeployOss({
+          ...options, open: true,
+          configBase: `${basePath}${trailingSlash ? '/' : ''}${suffix}`,
+          manifest: { fileName: `metadata/${fileName}` },
+        })
+        const config = { base: '/' }
+        hook(plugin.config).call({} as never, config, { command: 'build', mode: 'production' })
+        expect(config.base).toBe(`${basePath}/`)
+        const html = hook(plugin.transformIndexHtml).call({} as never, '<html><head></head></html>', {} as never)
+        const expected = `${basePath}/metadata/${encodeURIComponent(fileName)}${suffix}`
+        expect(html).toContain(`content="${expected.replaceAll('&', '&amp;')}"`)
+      }
+    },
+  ))
+})
+
 test('deploys the resolved output directory once at closeBundle', async () => {
   const plugin = vitePluginDeployOss({ ...options, open: true })
   hook(plugin.config).call({} as never, { base: '/' }, { command: 'build', mode: 'production' })
   hook(plugin.configResolved).call({} as never, { root: '/project', build: { outDir: 'output' } } as never)
   await hook(plugin.closeBundle).call({} as never)
   expect(deployOss).toHaveBeenCalledTimes(1)
-  expect(deployOss).toHaveBeenCalledWith(expect.objectContaining({ outDir: resolve('/project', 'output'), open: true }))
+  expect(deployOss).toHaveBeenCalledWith(expect.objectContaining({ outDir: resolve('/project', 'output').replaceAll('\\', '/'), open: true }))
 })
 
 test.each(['closed', 'build failed', 'config missing', 'resolved config missing'])(
@@ -131,5 +162,5 @@ test('recovers uploading and HTML injection after a failed build', async () => {
     'content="https://cdn.example.com/assets/oss-manifest.json"',
   )
   await hook(plugin.closeBundle).call({} as never)
-  expect(deployOss).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ outDir: resolve('/project', 'dist') }))
+  expect(deployOss).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ outDir: resolve('/project', 'dist').replaceAll('\\', '/') }))
 })

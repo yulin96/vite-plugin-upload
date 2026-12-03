@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { appendCliValue, loadDeployConfig, readCliValue } from '../shared/cli'
+import { loadDeployConfig, parseDeployArgs } from '../shared/cli'
 import { deployFtp } from './deploy'
 import type { DeployFtpOption } from './types'
 
@@ -37,81 +37,26 @@ Options:
   -h, --help               Show help
 `.trim()
 
-const parseArgs = (args: string[]): { configPath?: string; option: Partial<DeployFtpOption>; help: boolean } => {
-  const option: Partial<DeployFtpOption> = {}
-  let configPath: string | undefined
-  let help = false
-
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i]
-
-    switch (arg) {
-      case '-h':
-      case '--help':
-        help = true
-        break
-      case '--config':
-        configPath = readCliValue(args, i, arg)
-        i++
-        break
-      case '--outDir':
-      case '--host':
-      case '--user':
-      case '--password':
-      case '--alias': {
-        const key = arg.slice(2) as keyof DeployFtpOption
-        option[key] = readCliValue(args, i, arg) as never
-        i++
-        break
-      }
-      case '--uploadPath': {
-        option.uploadPath = appendCliValue(option.uploadPath, readCliValue(args, i, arg))
-        i++
-        break
-      }
-      case '--single-back-file': {
-        const value = readCliValue(args, i, arg)
-        option.singleBackFiles = option.singleBackFiles ? [...option.singleBackFiles, value] : [value]
-        i++
-        break
-      }
-      case '--debug':
-        option.debug = true
-        break
-      case '--auto-upload':
-        option.autoUpload = true
-        break
-      case '--single-back':
-        option.singleBack = true
-        break
-      case '--show-back-file':
-        option.showBackFile = true
-        break
-      case '--no-fancy':
-        option.fancy = false
-        break
-      case '--no-fail-on-error':
-        option.failOnError = false
-        break
-      case '--port':
-      case '--concurrency':
-      case '--maxRetries':
-      case '--retryDelay': {
-        const key = arg.slice(2) as 'port' | 'concurrency' | 'maxRetries' | 'retryDelay'
-        ;(option as Record<string, unknown>)[key] = Number(readCliValue(args, i, arg))
-        i++
-        break
-      }
-      default:
-        throw new Error(`Unknown option: ${arg}`)
-    }
-  }
-
-  return { configPath, option, help }
-}
-
 const main = async () => {
-  const { configPath, option, help } = parseArgs(process.argv.slice(2))
+  const { configPath, option, help } = parseDeployArgs<DeployFtpOption>(process.argv.slice(2), {
+    '--outDir': 'text',
+    '--host': 'text',
+    '--user': 'text',
+    '--password': 'text',
+    '--alias': 'text',
+    '--uploadPath': 'repeat',
+    '--port': 'number',
+    '--concurrency': 'number',
+    '--maxRetries': 'number',
+    '--retryDelay': 'number',
+    '--single-back-file': { key: 'singleBackFiles', value: 'list' },
+    '--debug': { key: 'debug', value: true },
+    '--auto-upload': { key: 'autoUpload', value: true },
+    '--single-back': { key: 'singleBack', value: true },
+    '--show-back-file': { key: 'showBackFile', value: true },
+    '--no-fancy': { key: 'fancy', value: false },
+    '--no-fail-on-error': { key: 'failOnError', value: false },
+  })
 
   if (help) {
     console.log(helpText)

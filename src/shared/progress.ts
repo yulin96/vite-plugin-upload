@@ -22,14 +22,6 @@ export const formatDuration = (seconds: number): string => {
   return `${mins}m${String(secs).padStart(2, '0')}s`
 }
 
-export const trimMiddle = (text: string, maxLength: number): string => {
-  if (text.length <= maxLength) return text
-  if (maxLength <= 10) return text.slice(0, maxLength)
-  const leftLength = Math.floor((maxLength - 3) / 2)
-  const rightLength = maxLength - 3 - leftLength
-  return `${text.slice(0, leftLength)}...${text.slice(-rightLength)}`
-}
-
 export const buildCapsuleBar = (ratio: number, width = 30): string => {
   const safeRatio = Math.max(0, Math.min(1, ratio))
   if (width <= 0) return ''

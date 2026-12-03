@@ -8,9 +8,57 @@ export const readCliValue = (args: string[], index: number, name: string): strin
   return value
 }
 
-export const appendCliValue = (current: string | string[] | undefined, value: string): string | string[] => {
-  if (Array.isArray(current)) return [...current, value]
-  return current ? [current, value] : value
+type CliOption = 'text' | 'number' | 'repeat' | 'filename' | { key: string; value: boolean | 'list' }
+
+export const parseDeployArgs = <T extends object>(args: string[], rules: Record<string, CliOption>) => {
+  const option: Record<string, unknown> = {}
+  let configPath: string | undefined
+  let help = false
+
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index]
+    if (arg === '-h' || arg === '--help') {
+      help = true
+      continue
+    }
+    if (arg === '--config') {
+      configPath = readCliValue(args, index++, arg)
+      continue
+    }
+    if (!Object.hasOwn(rules, arg)) throw new Error(`Unknown option: ${arg}`)
+
+    const rule = rules[arg]
+    const key = typeof rule === 'object' ? rule.key : arg.slice(2)
+    const operation = typeof rule === 'object' ? rule.value : rule
+    switch (operation) {
+      case true:
+      case false:
+        option[key] = operation
+        break
+      case 'filename': {
+        const next = args[index + 1]
+        option[key] = next && !next.startsWith('-') ? { fileName: args[++index] } : true
+        break
+      }
+      case 'list': {
+        const list = (option[key] ??= []) as string[]
+        list.push(readCliValue(args, index++, arg))
+        break
+      }
+      case 'repeat': {
+        const value = readCliValue(args, index++, arg)
+        const current = option[key]
+        if (Array.isArray(current)) current.push(value)
+        else option[key] = typeof current === 'string' ? [current, value] : value
+        break
+      }
+      default: {
+        const value = readCliValue(args, index++, arg)
+        option[key] = operation === 'number' ? Number(value) : value
+      }
+    }
+  }
+  return { configPath, option: option as Partial<T>, help }
 }
 
 const findDefaultConfig = async (defaultConfigFiles: string[]): Promise<string | undefined> => {

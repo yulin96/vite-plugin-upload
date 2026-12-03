@@ -2,24 +2,23 @@ import oss from 'ali-oss'
 import chalk from 'chalk'
 import { stat, unlink } from 'node:fs/promises'
 import { isAbsolute, sep as pathSeparator, relative, resolve } from 'node:path'
-import { printUploadedFiles, renderDebugPanel, type DebugTimingEntry } from '../shared/deploy-output'
+import { printUploadedFiles, renderDebugPanel, renderDeploymentResult, renderDeploymentStart, uploadTotals, type DebugTimingEntry } from '../shared/deploy-output'
 import { mapWithConcurrency } from '../shared/concurrency'
 import { TerminalReporter } from '../shared/terminal-reporter'
-import { createUploadQueue, isHtmlFile } from '../shared/upload-queue'
+import { uploadBatch } from '../shared/upload-batch'
+import { isHtmlFile } from '../shared/upload-queue'
 import { collectOssUploadFiles } from './files'
 import { deployOssManifest, validateManifestFilePath } from './manifest'
 import type { DeployOssOption, DeployOssResult, UploadResult, UploadTask } from './types'
 import { removeEmptyDirectories } from './utils/file'
 import {
-  ensureTrailingSlash,
   normalizeObjectKey,
+  normalizeOssUrlBase,
   normalizePathSegments,
   normalizeSlash,
-  normalizeUrlLikeBase,
   resolveManifestFileName,
 } from './utils/path'
-import { formatBytes, formatDuration } from './utils/progress'
-import { getLogSymbol, getPanelDot, renderInlineStats, renderPanel, type TerminalRow } from './utils/terminal'
+import { getLogSymbol } from '../shared/terminal'
 
 interface UploadBatchExecution {
   results: UploadResult[]
@@ -111,8 +110,7 @@ export const deployOss = async (option: DeployOssOption): Promise<DeployOssResul
   }
 
   const normalizedUploadDir = normalizePathSegments(uploadDir)
-  const normalizedConfigBase = configBase ? ensureTrailingSlash(normalizeUrlLikeBase(configBase)) : undefined
-  const normalizedAlias = alias ? normalizeUrlLikeBase(alias) : undefined
+  const normalizedAlias = alias ? normalizeOssUrlBase(alias).join('') : undefined
   const manifestFileName = resolveManifestFileName(manifest)
   const manifestRun = typeof manifest === 'object' ? manifest.run : undefined
   const effectiveAutoDelete = manifestFileName ? false : autoDelete
@@ -137,13 +135,11 @@ export const deployOss = async (option: DeployOssOption): Promise<DeployOssResul
     return normalizeSlash(resolvedFilePath)
   }
   const reporter = new TerminalReporter({ fancy })
-  const useInteractiveOutput = reporter.interactive
 
   const uploadFileWithRetry = async (
     client: oss,
     task: UploadTask,
     silentLogs: boolean,
-    maxRetries: number = retryTimes,
   ): Promise<UploadResult> => {
     const shouldUseMultipart = task.size >= multipartThreshold
     let checkpoint: oss.Checkpoint | undefined
@@ -155,7 +151,8 @@ export const deployOss = async (option: DeployOssOption): Promise<DeployOssResul
       'x-oss-forbid-overwrite': overwrite ? 'false' : 'true',
     }
 
-    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    const file = { file: task.filePath, relativeFilePath: task.relativeFilePath, name: task.name, size: task.size }
+    for (let attempt = 1; ; attempt++) {
       try {
         const result =
           shouldUseMultipart ?
@@ -181,70 +178,31 @@ export const deployOss = async (option: DeployOssOption): Promise<DeployOssResul
             }
           }
 
-          return {
-            success: true,
-            file: task.filePath,
-            relativeFilePath: task.relativeFilePath,
-            name: task.name,
-            size: task.size,
-            retries: attempt - 1,
-          }
+          return { ...file, success: true, retries: attempt - 1 }
         }
 
         throw new Error(`Upload failed with status: ${result.res.status}`)
       } catch (error) {
         const uploadError = error as { name?: string; code?: string }
         if (uploadError?.name === 'abort' || uploadError?.code === 'NoSuchUpload') checkpoint = undefined
-        if (attempt === maxRetries) {
+        if (attempt === retryTimes) {
           if (!silentLogs) {
             const reason = error instanceof Error ? error.message : String(error)
             console.log(`${getLogSymbol('danger')} ${task.relativeFilePath}  ${reason}`)
           }
-          return {
-            success: false,
-            file: task.filePath,
-            relativeFilePath: task.relativeFilePath,
-            name: task.name,
-            size: task.size,
-            retries: attempt - 1,
-            error: error as Error,
-          }
+          return { ...file, success: false, retries: attempt - 1, error: error as Error }
         }
 
         if (!silentLogs) {
-          console.log(`${getLogSymbol('warning')} ${task.relativeFilePath}  正在重试 (${attempt}/${maxRetries})`)
+          console.log(`${getLogSymbol('warning')} ${task.relativeFilePath}  正在重试 (${attempt}/${retryTimes})`)
         }
         await new Promise((resolvePromise) => setTimeout(resolvePromise, 1000 * attempt))
       }
     }
-
-    return {
-      success: false,
-      file: task.filePath,
-      relativeFilePath: task.relativeFilePath,
-      name: task.name,
-      size: task.size,
-      retries: maxRetries,
-      error: new Error('Max retries exceeded'),
-    }
   }
 
-  const uploadSingleTask = async (client: oss, task: UploadTask): Promise<UploadResult> =>
-    uploadFileWithRetry(client, task, false)
-
-  const uploadFilesInBatches = async (
-    client: oss,
-    files: string[],
-    windowSize: number = concurrency,
-  ): Promise<UploadBatchExecution> => {
-    const results: UploadResult[] = []
+  const uploadFilesInBatches = async (client: oss, files: string[]): Promise<UploadBatchExecution> => {
     const debugEntries: DebugTimingEntry[] = []
-    const totalFiles = files.length
-    const tasks: UploadTask[] = []
-    let completed = 0
-    let failed = 0
-    let uploadedBytes = 0
-
     const taskPrepareStartedAt = Date.now()
     const taskCandidates = await mapWithConcurrency(
       files,
@@ -254,10 +212,9 @@ export const deployOss = async (option: DeployOssOption): Promise<DeployOssResul
         const name = normalizeObjectKey(normalizedUploadDir, relativeFilePath)
 
         try {
-          const fileStats = await stat(filePath)
-          return { task: { filePath, relativeFilePath, name, size: fileStats.size } as UploadTask }
+          return { filePath, relativeFilePath, name, size: (await stat(filePath)).size }
         } catch (error) {
-          return { task: null, error: error as Error, filePath, relativeFilePath, name }
+          return { filePath, relativeFilePath, name, size: 0, error: error instanceof Error ? error : new Error(String(error)) }
         }
       },
     )
@@ -268,133 +225,16 @@ export const deployOss = async (option: DeployOssOption): Promise<DeployOssResul
       group: '前置操作',
     })
 
-    for (const candidate of taskCandidates) {
-      if (candidate.task) {
-        tasks.push(candidate.task)
-      } else {
-        failed++
-        completed++
-        results.push({
-          success: false,
-          file: candidate.filePath,
-          relativeFilePath: candidate.relativeFilePath,
-          name: candidate.name,
-          size: 0,
-          retries: 0,
-          error: candidate.error,
-        })
-      }
-    }
-
-    const totalBytes = tasks.reduce((sum, task) => sum + task.size, 0)
-    const startAt = Date.now()
-    const entryCount = tasks.filter((task) => isHtmlFile(task.relativeFilePath)).length
-    const safeWindowSize = Math.max(1, Math.min(windowSize, Math.max(entryCount, tasks.length - entryCount)))
-    const silentLogs = Boolean(useInteractiveOutput)
-    let spinnerFrameIndex = 0
-    const reportEvery = Math.max(1, Math.ceil(totalFiles / 6))
-    let lastReportedCompleted = -1
-
-    const updateProgress = () => {
-      const elapsedSeconds = (Date.now() - startAt) / 1000
-      const speed = elapsedSeconds > 0 ? uploadedBytes / elapsedSeconds : 0
-
-      if (!reporter.interactive) {
-        const progressRatio = totalFiles > 0 ? completed / totalFiles : 1
-        const percentage = Math.round(progressRatio * 100)
-        if (completed === 0 && totalFiles > 0) return
-        if (completed === lastReportedCompleted) return
-        if (completed === totalFiles || completed % reportEvery === 0) {
-          console.log(
-            `${chalk.gray('上传进度')} ${renderInlineStats([
-              chalk.bold(`${completed}/${totalFiles}`),
-              `${percentage}%`,
-              `${formatBytes(uploadedBytes)}/${formatBytes(totalBytes)}`,
-              `${formatBytes(speed)}/s`,
-            ])}`,
-          )
-          lastReportedCompleted = completed
-        }
-      } else {
-        reporter.progress({
-          completed,
-          totalFiles,
-          uploadedBytes,
-          totalBytes,
-          elapsedSeconds,
-          frameIndex: spinnerFrameIndex,
-        })
-      }
-    }
-
-    const refreshTimer =
-      reporter.interactive ?
-        setInterval(() => {
-          spinnerFrameIndex = (spinnerFrameIndex + 1) % 10
-          updateProgress()
-        }, 120)
-      : null
-    const queue = createUploadQueue(tasks, (task) => isHtmlFile(task.relativeFilePath), failed > 0)
-
-    const worker = async () => {
-      while (true) {
-        const task = await queue.next()
-        if (!task) return
-        updateProgress()
-
-        const result = await uploadFileWithRetry(client, task, silentLogs)
-        queue.complete(task, result.success)
-        completed++
-        if (result.success) {
-          uploadedBytes += result.size
-        } else {
-          failed++
-        }
-        results.push(result)
-        updateProgress()
-      }
-    }
-
-    updateProgress()
-
-    try {
-      await Promise.all(Array.from({ length: safeWindowSize }, () => worker()))
-    } finally {
-      if (refreshTimer) clearInterval(refreshTimer)
-    }
-
-    for (const task of queue.skippedEntries()) {
-      results.push({ success: false, file: task.filePath, relativeFilePath: task.relativeFilePath, name: task.name,
-        size: task.size, retries: 0, error: new Error('HTML upload skipped because an asset failed') })
-      completed++
-      failed++
-    }
-    updateProgress()
-
-    if (reporter.interactive) {
-      const elapsedSeconds = (Date.now() - startAt) / 1000
-      reporter.progress({
-        completed,
-        totalFiles,
-        uploadedBytes,
-        totalBytes,
-        elapsedSeconds,
-        frameIndex: spinnerFrameIndex,
-      })
-      reporter.clear()
-    } else if (failed > 0) {
-      console.log(`${getLogSymbol('warning')} 文件上传结束，成功 ${completed - failed}/${totalFiles}，失败 ${failed}`)
-    } else {
-      console.log(`${getLogSymbol('success')} 所有文件上传完成 (${totalFiles}/${totalFiles})`)
-    }
-
+    const batch = await uploadBatch(taskCandidates, concurrency, reporter, '所有文件上传完成', (worker, count) =>
+      Promise.all(Array.from({ length: count }, () => worker((task) => uploadFileWithRetry(client, task, reporter.interactive)))),
+    )
     debugEntries.push({
       label: '上传文件',
-      durationMs: Date.now() - startAt,
-      detail: `${tasks.length} 个成功候选 · 并发 ${safeWindowSize}`,
+      durationMs: batch.durationMs,
+      detail: `${batch.taskCount} 个成功候选 · 并发 ${batch.workers}`,
     })
 
-    return { results, debugEntries }
+    return { results: batch.results, debugEntries }
   }
 
   const startTime = Date.now()
@@ -432,41 +272,21 @@ export const deployOss = async (option: DeployOssOption): Promise<DeployOssResul
   const client = new oss({ region, accessKeyId, accessKeySecret, secure, bucket, ...props })
 
   console.log()
-  console.log(
-    renderPanel(
-      `${getPanelDot('info')} 准备部署`,
-      [
-        { label: '位置:', value: chalk.green(`${bucket} · ${region}`) },
-        {
-          label: '目标:',
-          value: chalk.yellow(
-            normalizedAlias ? `${normalizedUploadDir || '/'} · ${normalizedAlias}` : normalizedUploadDir || '/',
-          ),
-          preserveValue: true,
-        },
-        {
-          label: '文件:',
-          value: chalk.blue(`${files.length} 个 · ${resolvedOutDir}`),
-          preserveValue: true,
-        },
-        {
-          label: '策略:',
-          value: renderInlineStats([
-            `并发 ${concurrency}`,
-            `覆盖 ${overwrite ? '允许' : '禁止'}`,
-            manifestFileName ? `清单 ${manifestFileName}` : '清单关闭',
-            `最多尝试 ${retryTimes} 次`,
-          ]),
-        },
-      ],
-      'info',
-    ),
-  )
+  console.log(renderDeploymentStart(
+    `${bucket} · ${region}`,
+    normalizedAlias ? `${normalizedUploadDir || '/'} · ${normalizedAlias}` : normalizedUploadDir || '/',
+    files.length, resolvedOutDir, [
+      `并发 ${concurrency}`,
+      `覆盖 ${overwrite ? '允许' : '禁止'}`,
+      manifestFileName ? `清单 ${manifestFileName}` : '清单关闭',
+      `最多尝试 ${retryTimes} 次`,
+    ],
+  ))
 
   let completedResults: UploadResult[] = []
 
   try {
-    const uploadExecution = await uploadFilesInBatches(client, files, concurrency)
+    const uploadExecution = await uploadFilesInBatches(client, files)
     const { results, debugEntries: uploadDebugEntries } = uploadExecution
     completedResults = results
     if (debug) {
@@ -474,7 +294,6 @@ export const deployOss = async (option: DeployOssOption): Promise<DeployOssResul
     }
 
     const uploadedFileFailedCount = results.filter((result) => !result.success).length
-    let manifestSummary: string | null = null
     let manifestUrl: string | undefined
     let finalResults = results
 
@@ -491,13 +310,13 @@ export const deployOss = async (option: DeployOssOption): Promise<DeployOssResul
         fileName: manifestFileName,
         run: manifestRun,
         uploadDir: normalizedUploadDir,
-        configBase: normalizedConfigBase,
+        configBase,
         alias: normalizedAlias,
         debug,
         outDir: resolvedOutDir,
         concurrency,
         resolveOutDirFile,
-        upload: (task) => uploadSingleTask(client, task),
+        upload: (task) => uploadFileWithRetry(client, task, false),
       })
       finalResults = [...results, manifestDeployment.result]
       completedResults = finalResults
@@ -506,17 +325,12 @@ export const deployOss = async (option: DeployOssOption): Promise<DeployOssResul
         throw manifestDeployment.result.error || new Error(`Failed to upload manifest: ${manifestFileName}`)
       }
       manifestUrl = manifestDeployment.url
-      manifestSummary = manifestDeployment.url
     } else if (manifestFileName && uploadedFileFailedCount > 0) {
       console.warn(`${getLogSymbol('warning')} 有文件上传失败，已跳过清单文件`)
     }
 
-    const successCount = finalResults.filter((result) => result.success).length
-    const failedCount = finalResults.length - successCount
+    const totals = uploadTotals(finalResults)
     const durationSeconds = (Date.now() - startTime) / 1000
-    const uploadedBytes = finalResults.reduce((sum, result) => (result.success ? sum + result.size : sum), 0)
-    const retryCount = finalResults.reduce((sum, result) => sum + result.retries, 0)
-    const avgSpeed = durationSeconds > 0 ? uploadedBytes / durationSeconds : 0
 
     if (effectiveAutoDelete) {
       try {
@@ -533,58 +347,10 @@ export const deployOss = async (option: DeployOssOption): Promise<DeployOssResul
       }
     }
 
-    const resultRows: TerminalRow[] = [
-      {
-        label: '结果:',
-        value:
-          failedCount === 0 ?
-            chalk.green(
-              manifestSummary ?
-                `${results.length} 个产物 + 1 个清单 · 全部成功`
-              : `${successCount}/${finalResults.length} 全部成功`,
-            )
-          : chalk.yellow(`成功 ${successCount} 个，失败 ${failedCount} 个`),
-      },
-      {
-        label: '统计:',
-        value: renderInlineStats([
-          `${retryCount} 次重试`,
-          formatBytes(uploadedBytes),
-          `平均速度 ${formatBytes(avgSpeed)}/s`,
-          formatDuration(durationSeconds),
-        ]),
-      },
-      ...(
-        manifestSummary ?
-          [{ label: '清单:', value: chalk.cyan(manifestSummary), preserveValue: true, wrapValue: false }]
-        : []
-      ),
-    ]
-
-    if (failedCount > 0) {
-      const failedItems = finalResults.filter((result) => !result.success).slice(0, 2)
-      resultRows.push(
-        ...failedItems.map((item, index) => ({
-          label: `失败 ${index + 1}`,
-          value: chalk.red(`${item.name} · ${item.error?.message || 'unknown error'}`),
-          preserveValue: true,
-        })),
-      )
-      if (failedCount > failedItems.length) {
-        resultRows.push({
-          label: '其余',
-          value: chalk.gray(`还有 ${failedCount - failedItems.length} 个失败项未展开`),
-        })
-      }
-    }
-
-    console.log(
-      renderPanel(
-        failedCount === 0 ? `${getPanelDot('success')} 部署完成` : `${getPanelDot('warning')} 部署完成`,
-        resultRows,
-        failedCount === 0 ? 'success' : 'warning',
-      ),
-    )
+    console.log(renderDeploymentResult(finalResults, totals, durationSeconds,
+      manifestUrl ? { label: '清单', value: chalk.cyan(manifestUrl), preserveValue: true, wrapValue: false } : undefined,
+      manifestUrl ? `${results.length} 个产物 + 1 个清单 · 全部成功` : undefined,
+    ))
 
     if (showUploadedFiles) {
       printUploadedFiles(finalResults)
@@ -600,12 +366,12 @@ export const deployOss = async (option: DeployOssOption): Promise<DeployOssResul
 
     if (!showUploadedFiles) console.log()
     return {
-      success: failedCount === 0,
+      success: totals.failedCount === 0,
       results: finalResults,
       outDir: resolvedOutDir,
       durationSeconds,
-      uploadedBytes,
-      retryCount,
+      uploadedBytes: totals.uploadedBytes,
+      retryCount: totals.retryCount,
       manifestUrl,
     }
   } catch (error) {
@@ -626,8 +392,7 @@ export const deployOss = async (option: DeployOssOption): Promise<DeployOssResul
       printUploadedFiles(completedResults)
     }
 
-    const uploadedBytes = completedResults.reduce((sum, result) => (result.success ? sum + result.size : sum), 0)
-    const retryCount = completedResults.reduce((sum, result) => sum + result.retries, 0)
+    const { uploadedBytes, retryCount } = uploadTotals(completedResults)
 
     console.log()
     return {

@@ -10,6 +10,11 @@ export const ensureTrailingSlash = (value: string): string => {
   return `${value}/`
 }
 
+export const normalizeOssUrlBase = (base: string): [path: string, suffix: string] => {
+  const [path, suffix = ''] = base.trim().split(/([?#].*)/s, 2)
+  return [normalizeUrlLikeBase(path), suffix]
+}
+
 export const normalizeObjectKey = (targetDir: string, relativeFilePath: string): string =>
   normalizePathSegments(targetDir.trim(), relativeFilePath)
 
@@ -37,8 +42,10 @@ export const encodeUrlPath = (path: string): string =>
     .map((segment) => encodeURIComponent(segment))
     .join('/')
 
-export const joinUrlPath = (base: string, path: string): string =>
-  `${normalizeUrlLikeBase(base).replace(/\/+$/, '')}/${encodeUrlPath(path)}`
+export const joinUrlPath = (base: string, path: string): string => {
+  const [basePath, suffix] = normalizeOssUrlBase(base)
+  return `${basePath.replace(/\/+$/, '')}/${encodeUrlPath(path)}${suffix}`
+}
 
 export const resolveUploadedFileUrl = (
   relativeFilePath: string,
@@ -46,8 +53,8 @@ export const resolveUploadedFileUrl = (
   configBase?: string,
   alias?: string,
 ): string => {
-  if (configBase) return joinUrlPath(configBase, relativeFilePath)
-  if (alias) return joinUrlPath(alias, objectKey)
+  if (configBase?.trim()) return joinUrlPath(configBase, relativeFilePath)
+  if (alias?.trim()) return joinUrlPath(alias, objectKey)
   return objectKey
 }
 

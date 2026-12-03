@@ -3,8 +3,10 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { onTestFinished } from 'vitest'
 
+export const uploadPathFor = (...segments: string[]) => join(...segments).replaceAll('\\', '/')
+
 export const createUploadFixture = (files: Record<string, string | Buffer> = {}) => {
-  const outDir = mkdtempSync(join(tmpdir(), 'vite-plugin-upload-'))
+  const outDir = uploadPathFor(mkdtempSync(join(tmpdir(), 'vite-plugin-upload-')))
   onTestFinished(() => rmSync(outDir, { recursive: true, force: true }))
   for (const [name, content] of Object.entries(files)) {
     const filePath = join(outDir, name)

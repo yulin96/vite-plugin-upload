@@ -1,9 +1,10 @@
+import fc from 'fast-check'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Plugin } from 'vite'
 import { beforeEach, expect, test, vi } from 'vitest'
 import { vitePluginUpload } from '../src/index'
-import { createUploadFixture } from './helpers/upload'
+import { createUploadFixture, uploadPathFor } from './helpers/upload'
 
 const remote = vi.hoisted(() => ({ put: vi.fn(), uploadFrom: vi.fn() }))
 vi.mock('ali-oss', () => ({ default: class { put = remote.put } }))
@@ -43,6 +44,24 @@ const configure = (plugins: Plugin[], outDir: string) => {
   }
 }
 
+test('omitting open leaves both plugins inactive across output paths and FTP modes', async () => {
+  await fc.assert(fc.asyncProperty(
+    fc.boolean(),
+    fc.boolean(),
+    fc.integer({ min: 0, max: 9999 }),
+    async (autoUpload, manifest, id) => {
+      const plugins = vitePluginUpload({
+        ftp: { uploadPath: `/site/${id}`, autoUpload },
+        oss: { accessKeyId: '', accessKeySecret: '', bucket: '', region: '', uploadDir: '', manifest },
+      })
+      configure(plugins, `absent-output-${id}`)
+      for (const plugin of plugins) await hook(plugin.closeBundle).call({} as never)
+      expect(remote.put).not.toHaveBeenCalled()
+      expect(remote.uploadFrom).not.toHaveBeenCalled()
+    },
+  ))
+})
+
 test('defers OSS autoDelete until FTP has uploaded the same assets successfully', async () => {
   const { outDir } = createUploadFixture({ 'a.js': 'asset', 'index.html': 'entry' })
   const plugins = createPlugins()
@@ -52,7 +71,7 @@ test('defers OSS autoDelete until FTP has uploaded the same assets successfully'
   remote.uploadFrom.mockImplementation(async (file: string) => expect(readFileSync(file, 'utf8')).toBe(file.endsWith('a.js') ? 'asset' : 'entry'))
   await hook(plugins[1].closeBundle).call({} as never)
   expect(remote.put.mock.calls.map(([name]) => name)).toEqual(['assets/a.js'])
-  expect(remote.uploadFrom.mock.calls).toEqual([[join(outDir, 'a.js'), 'a.js'], [join(outDir, 'index.html'), 'index.html']])
+  expect(remote.uploadFrom.mock.calls).toEqual([[uploadPathFor(outDir, 'a.js'), 'a.js'], [uploadPathFor(outDir, 'index.html'), 'index.html']])
   expect(existsSync(join(outDir, 'a.js'))).toBe(false)
   expect(readFileSync(join(outDir, 'index.html'), 'utf8')).toBe('entry')
 })
@@ -76,4 +95,28 @@ test('retains local OSS assets when interactive FTP upload is cancelled', async 
   expect(remote.put.mock.calls.map(([name]) => name)).toEqual(['assets/a.js'])
   expect(remote.uploadFrom).not.toHaveBeenCalled()
   expect(readFileSync(join(outDir, 'a.js'), 'utf8')).toBe('asset')
+})
+
+test('combined deployments preserve local artifacts unless both transports complete', async () => {
+  await fc.assert(fc.asyncProperty(
+    fc.array(fc.string(), { minLength: 1, maxLength: 5 }),
+    fc.constantFrom('success', 'failure', 'cancelled'),
+    async (contents, ftpOutcome) => {
+      const files = contents.map((content, i) => [`asset-${i}.js`, content] as const)
+      const { outDir } = createUploadFixture({ ...Object.fromEntries(files), 'index.html': 'entry' })
+      const plugins = createPlugins(ftpOutcome !== 'cancelled')
+      configure(plugins, outDir)
+      remote.uploadFrom.mockReset().mockImplementation(async (file: string) => {
+        expect(existsSync(file)).toBe(true)
+        if (ftpOutcome === 'failure') throw new Error('FTP transfer rejected')
+      })
+      for (const plugin of plugins) await hook(plugin.closeBundle).call({} as never)
+      for (const [name, content] of files) {
+        const file = join(outDir, name)
+        if (ftpOutcome === 'success') expect(existsSync(file)).toBe(false)
+        else expect(readFileSync(file, 'utf8')).toBe(content)
+      }
+      expect(readFileSync(join(outDir, 'index.html'), 'utf8')).toBe('entry')
+    },
+  ), { numRuns: 25 })
 })
