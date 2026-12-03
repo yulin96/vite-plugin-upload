@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events'
-import { readFileSync } from 'node:fs'
+import { readFileSync, symlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { expect, test, vi } from 'vitest'
@@ -24,4 +24,10 @@ test('rejects ZIP encoder errors through the promise instead of an uncaught even
 test('keeps FTP file identity including whitespace and hidden files', () => {
   const { outDir } = createUploadFixture({ ' only.js ': 'abc', '.well-known/a.json': '{}' })
   expect(getFtpUploadFiles(outDir).sort()).toEqual([' only.js ', '.well-known/a.json'])
+})
+
+test('terminates cleanly when scanning a circular directory symlink', () => {
+  const { outDir } = createUploadFixture({ 'nested/a.js': 'abc' })
+  symlinkSync(outDir, join(outDir, 'nested', 'loop'), 'junction')
+  expect(getFtpUploadFiles(outDir)).toEqual(['nested/a.js'])
 })

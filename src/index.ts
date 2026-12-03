@@ -4,23 +4,10 @@ import type { DeployFtpOption, vitePluginDeployFtpOption } from './ftp'
 import vitePluginDeployOss, { defineDeployConfig as defineDeployOssConfig, deployOss } from './oss'
 import type { DeployOssOption, vitePluginDeployOssOption } from './oss'
 import type { DeployOssResult } from './oss/types'
-import { cleanupOssUploads } from './oss/cleanup'
 
-export {
-  defineDeployFtpConfig,
-  defineDeployOssConfig,
-  deployFtp,
-  deployOss,
-  vitePluginDeployFtp,
-  vitePluginDeployOss,
-}
+export { defineDeployFtpConfig, defineDeployOssConfig, deployFtp, deployOss, vitePluginDeployFtp, vitePluginDeployOss }
 export const defineUploadConfig = (option: VitePluginUploadOption): VitePluginUploadOption => option
-export type {
-  DeployFtpOption,
-  DeployOssOption,
-  vitePluginDeployFtpOption,
-  vitePluginDeployOssOption,
-}
+export type { DeployFtpOption, DeployOssOption, vitePluginDeployFtpOption, vitePluginDeployOssOption }
 
 export interface VitePluginUploadOption {
   oss?: vitePluginDeployOssOption | false
@@ -38,15 +25,15 @@ export function vitePluginUpload(option: VitePluginUploadOption): Plugin[] {
       deferCleanup ? (result) => { ossDeployment = result } : undefined,
     ))
   }
-
   if (option.ftp) {
     plugins.push(vitePluginDeployFtp(option.ftp, deferCleanup ? async (result) => {
-      if (result.success && result.targets.length > 0 && ossDeployment?.success) {
-        await cleanupOssUploads(ossDeployment)
-        ossDeployment = undefined
+      const pending = ossDeployment
+      ossDeployment = undefined
+      if (result.success && result.targets.length > 0 && pending?.success) {
+        const { cleanupUploadedFiles } = await import('./shared/fs')
+        await cleanupUploadedFiles(pending.outDir, pending.results)
       }
     } : undefined))
   }
-
   return plugins
 }

@@ -1,73 +1,49 @@
 import type { Plugin } from 'vite'
 import { createDeployPlugin } from '../shared/deploy-plugin'
-import { deployOss } from './deploy'
 import type { DeployOssOption, DeployOssResult, vitePluginDeployOssOption } from './types'
-import {
-  ensureTrailingSlash,
-  normalizeOssUrlBase,
-  resolveManifestFileName,
-  resolveRemoteManifestUrl,
-} from './utils/path'
+import { ensureTrailingSlash, normalizeOssUrlBase, resolveManifestFileName, resolveRemoteManifestUrl } from './utils/path'
 
-export { deployOss }
+export const deployOss = async (option: DeployOssOption): Promise<DeployOssResult> =>
+  (await import('./deploy')).deployOss(option)
 export const defineDeployConfig = (option: DeployOssOption): DeployOssOption => option
+export type {
+  DeployOssOption, DeployOssResult, ManifestConfig, ManifestFileItem, ManifestOption, ManifestPayload,
+  UploadResult, UploadTask, vitePluginDeployOssOption,
+} from './types'
 
-const escapeHtmlAttribute = (value: string): string =>
-  value.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+const escapeAttr = (v: string) => v.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
 
 const injectManifestMeta = (html: string, manifestUrl: string): string => {
-  const newline = html.includes('\r\n') ? '\r\n' : '\n'
-  const headIndent = html.match(/^([ \t]*)<head\b/im)?.[1] || ''
-  const metaIndent = `${headIndent}${headIndent.includes('\t') ? '\t' : '  '}`
-  const meta = `<meta name="vite-plugin-upload-manifest" content="${escapeHtmlAttribute(manifestUrl)}">`
-  return html.replace(
-    /(<head\b[^>]*>)[ \t]*(?:\r?\n)?/i,
-    (_match, headTag: string) => `${headTag}${newline}${metaIndent}${meta}${newline}${newline}`,
-  )
+  const nl = html.includes('\r\n') ? '\r\n' : '\n'
+  const meta = `<meta name="vite-plugin-upload-manifest" content="${escapeAttr(manifestUrl)}">`
+  let done = false
+  return html.replace(/<!--[\s\S]*?-->|([ \t]*)(<head(?:\s[^>]*)?>)[ \t]*(?:\r?\n)?/gi, (m, indent: string | undefined, tag: string | undefined) => {
+    if (done || !tag) return m
+    done = true
+    const lead = indent ?? ''
+    return `${lead}${tag}${nl}${lead}${lead.includes('\t') ? '\t' : '  '}${meta}${nl}${nl}`
+  })
 }
-
-export type {
-  DeployOssOption,
-  DeployOssResult,
-  ManifestConfig,
-  ManifestFileItem,
-  ManifestOption,
-  ManifestPayload,
-  UploadResult,
-  UploadTask,
-  vitePluginDeployOssOption,
-} from './types'
 
 export default function vitePluginDeployOss(
   option: vitePluginDeployOssOption,
   onDeployed?: (result: DeployOssResult) => void | Promise<void>,
 ): Plugin {
   const { open = false, configBase, alias, manifest, uploadDir } = option || {}
-
-  const [basePath] = normalizeOssUrlBase(configBase ?? '')
-  const viteBase = ensureTrailingSlash(basePath)
-  const manifestFileName = open ? resolveManifestFileName(manifest) : null
-  const manifestUrl =
-    manifestFileName ?
-      resolveRemoteManifestUrl(manifestFileName, uploadDir, configBase, alias)
-    : null
-
+  const viteBase = ensureTrailingSlash(normalizeOssUrlBase(configBase ?? '')[0])
+  const manifestFile = open ? resolveManifestFileName(manifest) : null
+  const manifestUrl = manifestFile ? resolveRemoteManifestUrl(manifestFile, uploadDir, configBase, alias) : null
   const { plugin, isEnabled } = createDeployPlugin(
     'vite-plugin-deploy-oss',
     open,
-    async (outDir) => {
-      const result = await deployOss({ ...option, outDir })
-      await onDeployed?.(result)
-    },
-    (config) => { config.base = viteBase || config.base },
+    async (outDir) => { const res = await deployOss({ ...option, outDir }); await onDeployed?.(res) },
+    (config) => { if (viteBase) config.base = viteBase },
   )
   return {
     ...plugin,
     transformIndexHtml: {
       order: 'post',
-      handler(html) {
-        if (isEnabled() && manifestUrl) return injectManifestMeta(html, manifestUrl)
-      },
+      handler(html) { if (isEnabled() && manifestUrl) return injectManifestMeta(html, manifestUrl) },
     },
   }
 }

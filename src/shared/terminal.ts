@@ -4,30 +4,35 @@ import logSymbols from 'log-symbols'
 import stringWidth from 'string-width'
 import wrapAnsi from 'wrap-ansi'
 
-export interface TerminalRow {
-  label: string
-  value: string
-  preserveValue?: boolean
-  wrapValue?: boolean
-}
-
+export interface TerminalRow { label: string; value: string; preserveValue?: boolean; wrapValue?: boolean }
 type PanelTone = 'info' | 'success' | 'muted' | 'warning' | 'danger'
 
-const panelTitleColor: Record<PanelTone, (text: string) => string> = {
-  info: chalk.cyan,
-  success: chalk.green,
-  muted: chalk.gray,
-  warning: chalk.yellow,
-  danger: chalk.red,
+const TONE: Record<PanelTone, (s: string) => string> = {
+  info: chalk.cyan, success: chalk.green, muted: chalk.gray, warning: chalk.yellow, danger: chalk.red,
+}
+const SYMBOLS = { success: logSymbols.success, warning: logSymbols.warning, danger: logSymbols.error } as const
+const cleanLabel = (s: string) => s.replace(/[:：]\s*$/, '')
+
+export const formatBytes = (bytes: number): string => {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  let v = bytes, i = 0
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++ }
+  return `${v.toFixed(v >= 100 || i === 0 ? 0 : 1)} ${units[i]}`
 }
 
-const getTerminalWidth = () => process.stdout?.columns || 100
-const getPanelInnerWidth = (terminalWidth = getTerminalWidth()) => Math.max(20, Math.min(84, terminalWidth - 2))
-const padVisual = (text: string, width: number) => `${text}${' '.repeat(Math.max(0, width - stringWidth(text)))}`
-const normalizeLabel = (label: string) => label.replace(/[:：]\s*$/, '')
-const fitVisual = (text: string, width: number) => {
+export const formatDuration = (sec: number): string => {
+  if (!Number.isFinite(sec) || sec < 0) return '--'
+  const r = Math.round(sec), m = Math.floor(r / 60)
+  return m === 0 ? `${r}s` : `${m}m${String(r % 60).padStart(2, '0')}s`
+}
+
+export const buildCapsuleBar = (ratio: number, width = 30): string => {
   if (width <= 0) return ''
-  return cliTruncate(text, width, { position: 'middle' })
+  const c = Math.max(0, Math.min(1, ratio))
+  if (c >= 1) return chalk.green('█'.repeat(width))
+  const i = Math.min(width - 1, Math.floor(width * c))
+  return `${i > 0 ? chalk.green('█'.repeat(i)) : ''}${chalk.cyanBright('▸')}${i < width - 1 ? chalk.gray('░'.repeat(width - i - 1)) : ''}`
 }
 
 export const renderPanel = (
@@ -35,65 +40,27 @@ export const renderPanel = (
   rows: TerminalRow[],
   tone: PanelTone = 'info',
   footer?: string,
-  terminalWidth?: number,
+  terminalWidth = process.stdout?.columns || 100,
 ): string => {
-  const titleColor = panelTitleColor[tone]
-  const innerWidth = getPanelInnerWidth(terminalWidth)
-  const labelWidth = rows.length > 0 ? Math.max(...rows.map((row) => stringWidth(normalizeLabel(row.label)))) : 0
-  const contentLines: string[] = [titleColor(chalk.bold(cliTruncate(title, innerWidth, { position: 'end' })))]
-
+  const inner = Math.max(20, Math.min(84, terminalWidth - 2))
+  const labelW = rows.reduce((m, r) => Math.max(m, stringWidth(cleanLabel(r.label))), 0)
+  const lines = [TONE[tone](chalk.bold(cliTruncate(title, inner, { position: 'end' })))]
   for (const row of rows) {
-    const paddedLabel = padVisual(normalizeLabel(row.label), labelWidth)
-    const prefix = `  ${paddedLabel}  `
-    const availableValueWidth = Math.max(8, innerWidth - stringWidth(prefix))
-    if (row.preserveValue) {
-      if (row.wrapValue === false) {
-        contentLines.push(`${chalk.gray(prefix)}${row.value}`)
-        continue
-      }
-      const wrappedLines = wrapAnsi(row.value, availableValueWidth, {
-        hard: true,
-        trim: false,
-        wordWrap: false,
-      }).split('\n')
-      contentLines.push(`${chalk.gray(prefix)}${wrappedLines[0] || ''}`)
-      contentLines.push(...wrappedLines.slice(1).map((line) => `${' '.repeat(stringWidth(prefix))}${line}`))
-    } else {
-      contentLines.push(`${chalk.gray(prefix)}${fitVisual(row.value, availableValueWidth)}`)
+    const label = cleanLabel(row.label)
+    const prefix = `  ${label}${' '.repeat(Math.max(0, labelW - stringWidth(label)))}  `
+    const pW = stringWidth(prefix), avail = Math.max(8, inner - pW)
+    if (!row.preserveValue) lines.push(`${chalk.gray(prefix)}${cliTruncate(row.value, avail, { position: 'middle' })}`)
+    else if (row.wrapValue === false) lines.push(`${chalk.gray(prefix)}${row.value}`)
+    else {
+      const [first = '', ...rest] = wrapAnsi(row.value, avail, { hard: true, trim: false, wordWrap: false }).split('\n')
+      lines.push(`${chalk.gray(prefix)}${first}`, ...rest.map((l) => `${' '.repeat(pW)}${l}`))
     }
   }
-
-  if (footer) {
-    contentLines.push('', chalk.gray(cliTruncate(footer, innerWidth, { position: 'middle' })))
-  }
-  return contentLines.join('\n')
+  if (footer) lines.push('', chalk.gray(cliTruncate(footer, inner, { position: 'middle' })))
+  return lines.join('\n')
 }
 
 export const renderInlineStats = (items: Array<string | false | null | undefined>): string =>
   items.filter(Boolean).join(chalk.gray(' · '))
-
-export const getPanelDot = (tone: PanelTone = 'success'): string => {
-  switch (tone) {
-    case 'info':
-      return chalk.cyan('●')
-    case 'success':
-      return chalk.green('●')
-    case 'muted':
-      return chalk.gray('●')
-    case 'warning':
-      return chalk.yellow('●')
-    case 'danger':
-      return chalk.red('●')
-  }
-}
-
-export const getLogSymbol = (tone: 'success' | 'warning' | 'danger'): string => {
-  switch (tone) {
-    case 'success':
-      return logSymbols.success
-    case 'warning':
-      return logSymbols.warning
-    case 'danger':
-      return logSymbols.error
-  }
-}
+export const getPanelDot = (tone: PanelTone = 'success'): string => TONE[tone]('●')
+export const getLogSymbol = (tone: keyof typeof SYMBOLS): string => SYMBOLS[tone]

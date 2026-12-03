@@ -20,3 +20,11 @@ test('repeated CLI values retain order and preserve the singleton shapes', () =>
     expect(option.singleBackFiles).toEqual(values.length ? values : undefined)
   }))
 })
+
+test('supports --flag=value including hyphenated values and rejects values on boolean flags', () => {
+  const rules = { '--password': 'text', '--port': 'number', '--debug': { key: 'debug', value: true } } as const
+  const { option } = parseDeployArgs<{ password?: string; port?: number }>(['--password=-secret-', '--port=2121'], rules)
+  expect(option).toEqual({ password: '-secret-', port: 2121 })
+  expect(() => parseDeployArgs(['--password='], rules)).toThrow('--password requires a value')
+  expect(() => parseDeployArgs(['--debug=true'], rules)).toThrow('--debug does not take a value')
+})

@@ -62,3 +62,34 @@ test('creates a complete remote ZIP backup and cleans its temporary files', asyn
   expect(existsSync(client.uploadFrom.mock.calls[0]?.[0])).toBe(false)
   expect(existsSync(client.downloadTo.mock.calls[0]?.[0])).toBe(false)
 })
+
+test('ignores unsafe remote entry names and reuses prefetched root listings in full backup', async () => {
+  const client = createClient()
+  const prefetched = [
+    { name: '..', type: FileType.File, size: 1 },
+    { name: '../escape.txt', type: FileType.File, size: 1 },
+    { name: 'sub/nested.txt', type: FileType.File, size: 1 },
+    { name: 'C:evil.txt', type: FileType.File, size: 1 },
+    { name: 'safe.js', type: FileType.File, size: 4 },
+  ]
+  client.downloadTo.mockImplementation(async (file: string) => writeFileSync(file, 'safe'))
+  client.uploadFrom.mockResolvedValue(undefined)
+  const result = await createBackupFile(client as unknown as Client, '/site', '', false, undefined, prefetched as never)
+  expect(result?.items).toHaveLength(1)
+  expect(client.list).not.toHaveBeenCalled()
+  expect(client.downloadTo).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/safe\.js$/), '/site/safe.js')
+})
+
+test('handles dotfiles, skips directories, and blocks drive-letter paths in single-file backup', async () => {
+  const client = createClient()
+  client.list.mockResolvedValue([
+    { name: '.htaccess', type: FileType.File },
+    { name: 'assets', type: FileType.Directory },
+  ])
+  client.downloadTo.mockImplementation(async (file: string) => writeFileSync(file, 'rules'))
+  client.uploadFrom.mockResolvedValue(undefined)
+  const result = await createSingleBackup(client as unknown as Client, '/site', '', ['.htaccess', 'assets', 'C:/win.ini'])
+  expect(result?.items).toHaveLength(1)
+  expect(result?.items[0]).toMatch(/^\/site\/\.htaccess\.\d{8}_\d{6}$/)
+  expect(client.downloadTo).toHaveBeenCalledTimes(1)
+})

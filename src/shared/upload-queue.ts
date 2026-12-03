@@ -1,28 +1,24 @@
 export const isHtmlFile = (name: string): boolean => /\.html?$/i.test(name)
 
 export const createUploadQueue = <T>(tasks: T[], isEntry: (task: T) => boolean, preparationFailed = false) => {
-  const assets = tasks.filter((task) => !isEntry(task))
+  const assets = tasks.filter((t) => !isEntry(t))
   const entries = tasks.filter(isEntry)
-  let assetIndex = 0
-  let entryIndex = 0
-  let pendingAssets = assets.length
-  let assetFailed = preparationFailed
-  let finishAssets!: () => void
-  const assetsFinished = new Promise<void>((resolve) => { finishAssets = resolve })
-  if (pendingAssets === 0) finishAssets()
+  let assetIndex = 0, entryIndex = 0, pending = assets.length, failed = preparationFailed
+  let done!: () => void
+  const ready = new Promise<void>((r) => { done = r })
+  if (pending === 0) done()
 
   return {
     async next(): Promise<T | undefined> {
       if (assetIndex < assets.length) return assets[assetIndex++]
-      await assetsFinished
-      if (assetFailed) return undefined
-      return entries[entryIndex++]
+      await ready
+      return failed ? undefined : entries[entryIndex++]
     },
     complete(task: T, success: boolean) {
       if (isEntry(task)) return
-      if (!success) assetFailed = true
-      if (--pendingAssets === 0) finishAssets()
+      if (!success) failed = true
+      if (--pending === 0) done()
     },
-    skippedEntries: () => assetFailed ? entries : [],
+    skippedEntries: () => (failed ? entries : []),
   }
 }

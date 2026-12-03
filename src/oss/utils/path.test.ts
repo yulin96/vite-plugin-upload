@@ -1,7 +1,7 @@
 import { expect, test } from 'vitest'
 import { normalizeManifestFileName, resolveManifestFileName, resolveRemoteManifestUrl, resolveUploadedFileUrl } from './path'
 
-test.each(['../outside.json', 'nested/../../outside.json', '/tmp/outside.json', 'C:\\outside.json', './manifest.json', '', '   '])(
+test.each(['../outside.json', 'nested/../../outside.json', '/tmp/outside.json', 'C:\\outside.json', 'C:outside.json', 'a\0b.json', './manifest.json', '', '   '])(
   'rejects unsafe manifest path %j', (name) => {
     expect(() => normalizeManifestFileName(name)).toThrow('manifest.fileName')
   },

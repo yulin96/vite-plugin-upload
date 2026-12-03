@@ -1,211 +1,138 @@
 import { FileType, type Client, type FileInfo } from 'basic-ftp'
 import chalk from 'chalk'
-import dayjs from 'dayjs'
-import fs from 'node:fs'
+import { mkdir } from 'node:fs/promises'
 import path from 'node:path'
-import type { TerminalReporter, TerminalSpinner } from '../shared/terminal-reporter'
-import type { BackupSummary } from './types'
-import { createTempDir, createZipFile } from './utils/file'
-import { normalizeRemotePath, normalizeSelectionPath, resolveDisplayUrl } from './utils/path'
+import { resolveOutDirFile } from '../shared/fs'
+import { formatTimestamp, normalizePathSegments, toError } from '../shared/path'
 import { getPanelDot, renderPanel } from '../shared/terminal'
+import type { TerminalReporter } from '../shared/terminal-reporter'
+import type { BackupSummary } from './types'
+import { createTempDir, createZipFile, normalizeRemotePath, resolveDisplayUrl } from './utils/file'
 
-const backupArchivePattern = /^backup_\d{8}_\d{6}\.zip$/i
+const BACKUP_ZIP_RE = /^backup_\d{8}_\d{6}\.zip$/i
+const isSafeName = (name: string) => Boolean(name) && name !== '.' && name !== '..' && !/[\\/\0]|^[a-zA-Z]:/.test(name)
 
 export const renderBackupPanel = (summary: BackupSummary): string => {
-  const previewItems = summary.items.slice(0, 2)
-  const rows = [
+  const preview = summary.items.slice(0, 2)
+  return renderPanel(`${getPanelDot('success')} ${summary.title}`, [
     { label: '结果:', value: chalk.green(`${summary.items.length} 个备份文件`) },
-    ...previewItems.map((item, index) => ({
-      label: `文件 ${index + 1}:`,
-      value: chalk.cyan(item),
-      preserveValue: true,
-    })),
-  ]
-
-  if (summary.items.length > previewItems.length) {
-    rows.push({
-      label: '其余:',
-      value: chalk.gray(`还有 ${summary.items.length - previewItems.length} 个备份项未展开`),
-    })
-  }
-
-  return renderPanel(`${getPanelDot('success')} ${summary.title}`, rows, 'success')
+    ...preview.map((item, i) => ({ label: `文件 ${i + 1}:`, value: chalk.cyan(item), preserveValue: true })),
+    ...(summary.items.length > preview.length
+      ? [{ label: '其余:', value: chalk.gray(`还有 ${summary.items.length - preview.length} 个备份项未展开`) }]
+      : []),
+  ], 'success')
 }
 
-const downloadRemoteFilesForBackup = async (
-  client: Client,
-  remoteDir: string,
-  localDir: string,
-  downloadedFiles: Array<{ remotePath: string; size: number }> = [],
+const downloadRemoteTree = async (
+  client: Client, remoteDir: string, localDir: string, out: Array<{ remotePath: string; size: number }> = [], prefetched?: FileInfo[],
 ) => {
-  if (!fs.existsSync(localDir)) fs.mkdirSync(localDir, { recursive: true })
-  const remoteEntries = await client.list(remoteDir)
-
-  for (const entry of remoteEntries) {
+  await mkdir(localDir, { recursive: true })
+  for (const entry of prefetched ?? (await client.list(remoteDir))) {
+    if (!isSafeName(entry.name) || entry.type === FileType.SymbolicLink || BACKUP_ZIP_RE.test(entry.name)) continue
     const remotePath = normalizeRemotePath(remoteDir, entry.name)
-    const localPath = path.join(localDir, entry.name)
-
-    if (entry.type === FileType.Directory) {
-      await downloadRemoteFilesForBackup(client, remotePath, localPath, downloadedFiles)
-      continue
-    }
-    if (entry.type === FileType.SymbolicLink || backupArchivePattern.test(entry.name)) continue
-    if (entry.type === FileType.File) {
-      await client.downloadTo(localPath, remotePath)
-      downloadedFiles.push({ remotePath, size: entry.size })
-      continue
-    }
-
+    const localPath = resolveOutDirFile(localDir, entry.name)
+    if (entry.type === FileType.Directory) { await downloadRemoteTree(client, remotePath, localPath, out); continue }
     try {
       await client.downloadTo(localPath, remotePath)
-      downloadedFiles.push({ remotePath, size: entry.size })
-    } catch (downloadError) {
-      try {
-        await downloadRemoteFilesForBackup(client, remotePath, localPath, downloadedFiles)
-      } catch {
-        throw downloadError
-      }
+      out.push({ remotePath, size: entry.size })
+    } catch (downloadErr) {
+      if (entry.type === FileType.File) throw downloadErr
+      try { await downloadRemoteTree(client, remotePath, localPath, out) } catch { throw downloadErr }
     }
   }
-
-  return downloadedFiles
+  return out
 }
 
 export const createBackupFile = async (
-  client: Client,
-  dir: string,
-  alias: string,
-  showBackFile = false,
-  reporter?: TerminalReporter,
+  client: Client, dir: string, alias: string, showBackFile = false, reporter?: TerminalReporter, remoteFiles?: FileInfo[],
 ): Promise<BackupSummary | null> => {
   const targetUrl = resolveDisplayUrl(alias, dir)
-  const backupSpinner = reporter?.spinner(`创建备份文件中 ${chalk.yellow(`==> ${targetUrl}`)}`) ?? null
-  const fileName = `backup_${dayjs().format('YYYYMMDD_HHmmss')}.zip`
-  const tempDir = createTempDir('backup-download')
-  const zipTempDir = createTempDir('backup-zip')
-  const zipFilePath = path.join(zipTempDir.path, fileName)
-
+  const spinner = reporter?.spinner(`下载远程文件中 ${chalk.yellow(`==> ${targetUrl}`)}`) ?? null
+  const fileName = `backup_${formatTimestamp()}.zip`
+  const dlDir = createTempDir('backup-download')
+  const zipDir = createTempDir('backup-zip')
   try {
-    if (backupSpinner) backupSpinner.text = `下载远程文件中 ${chalk.yellow(`==> ${targetUrl}`)}`
-    const downloadedFiles = await downloadRemoteFilesForBackup(client, dir, tempDir.path)
-
-    if (downloadedFiles.length === 0) {
-      backupSpinner?.warn('未找到可备份的远程文件')
-      return null
-    }
-
+    const downloaded = await downloadRemoteTree(client, dir, dlDir.path, [], remoteFiles)
+    if (!downloaded.length) { spinner?.warn('未找到可备份的远程文件'); return null }
     if (showBackFile) {
-      backupSpinner?.clear()
-      console.log(chalk.cyan(`\n开始备份远程文件，共 ${downloadedFiles.length} 个文件:`))
-      downloadedFiles.forEach((file) => console.log(chalk.gray(`  - ${file.remotePath} (${file.size} bytes)`)))
+      spinner?.clear()
+      console.log(chalk.cyan(`\n开始备份远程文件，共 ${downloaded.length} 个文件:`))
+      downloaded.forEach((f) => console.log(chalk.gray(`  - ${f.remotePath} (${f.size} bytes)`)))
     }
-
-    if (backupSpinner) backupSpinner.text = `下载远程文件成功 ${chalk.yellow(`==> ${targetUrl}`)}`
-    await createZipFile(tempDir.path, zipFilePath)
-    const backupRemotePath = normalizeRemotePath(dir, fileName)
-    if (backupSpinner) {
-      backupSpinner.text = `压缩完成, 准备上传 ${chalk.yellow(`==> ${resolveDisplayUrl(alias, backupRemotePath)}`)}`
-    }
-    await client.uploadFrom(zipFilePath, backupRemotePath)
-    backupSpinner?.stop()
-    return { title: '备份完成', items: [resolveDisplayUrl(alias, backupRemotePath)] }
+    const zipPath = path.join(zipDir.path, fileName)
+    const remotePath = normalizeRemotePath(dir, fileName)
+    await createZipFile(dlDir.path, zipPath)
+    if (spinner) spinner.text = `压缩完成, 准备上传 ${chalk.yellow(`==> ${resolveDisplayUrl(alias, remotePath)}`)}`
+    await client.uploadFrom(zipPath, remotePath)
+    spinner?.stop()
+    return { title: '备份完成', items: [resolveDisplayUrl(alias, remotePath)] }
   } catch (error) {
-    backupSpinner?.fail('备份失败')
+    spinner?.fail('备份失败')
     throw error
   } finally {
-    tempDir.cleanup()
-    zipTempDir.cleanup()
+    dlDir.cleanup()
+    zipDir.cleanup()
   }
 }
 
 export const createSingleBackup = async (
-  client: Client,
-  dir: string,
-  alias: string,
-  singleBackFiles: string[],
-  showBackFile = false,
-  reporter?: TerminalReporter,
-  remoteFiles?: FileInfo[],
+  client: Client, dir: string, alias: string, singleBackFiles: string[], showBackFile = false, reporter?: TerminalReporter, remoteFiles?: FileInfo[],
 ): Promise<BackupSummary | null> => {
-  const timestamp = dayjs().format('YYYYMMDD_HHmmss')
-  const backupSpinner = reporter?.spinner(`备份指定文件中 ${chalk.yellow(`==> ${resolveDisplayUrl(alias, dir)}`)}`) ?? null
+  const timestamp = formatTimestamp()
   const tempDir = createTempDir('single-backup')
-  let backupProgressSpinner: TerminalSpinner | null = null
-
+  let spinner = reporter?.spinner(`备份指定文件中 ${chalk.yellow(`==> ${resolveDisplayUrl(alias, dir)}`)}`) ?? null
   try {
-    const normalizedSingleBackFiles = singleBackFiles
-      .map((fileName) => normalizeSelectionPath(fileName))
-      .map((fileName) => fileName.split('/').filter((segment) => segment && segment !== '.').join('/'))
-      .filter((fileName) => !fileName.split('/').includes('..'))
-      .filter(Boolean)
-    const backupTasks = Array.from(new Set(normalizedSingleBackFiles)).map((fileName) => ({ fileName }))
-
-    if (backupTasks.length === 0) {
-      backupSpinner?.warn('未找到需要备份的文件')
-      return null
-    }
-
-    backupSpinner?.stop()
+    const tasks = Array.from(new Set(
+      singleBackFiles
+        .filter((n) => !/^[a-zA-Z]:|\0/.test(n.trim()))
+        .map((n) => normalizePathSegments(n).split('/').filter((s) => s && s !== '.').join('/'))
+        .filter((n) => Boolean(n) && !n.split('/').includes('..')),
+    ))
+    if (!tasks.length) { spinner?.warn('未找到需要备份的文件'); return null }
+    spinner?.stop()
     if (showBackFile) {
-      console.log(chalk.cyan(`\n开始单文件备份，共 ${backupTasks.length} 个文件:`))
-      backupTasks.forEach((task) => console.log(chalk.gray(`  - ${task.fileName}`)))
+      console.log(chalk.cyan(`\n开始单文件备份，共 ${tasks.length} 个文件:`))
+      tasks.forEach((f) => console.log(chalk.gray(`  - ${f}`)))
     }
-    backupProgressSpinner = reporter?.spinner('正在备份文件...') ?? null
+    spinner = reporter?.spinner('正在备份文件...') ?? null
 
-    const backedUpFiles: string[] = []
-    const directoryListings = new Map<string, FileInfo[]>()
-    if (remoteFiles) directoryListings.set(dir, remoteFiles)
-    const listDirectory = async (remoteDir: string) => {
-      let entries = directoryListings.get(remoteDir)
-      if (!entries) {
-        entries = await client.list(remoteDir)
-        directoryListings.set(remoteDir, entries)
-      }
+    const listings = new Map<string, FileInfo[]>(remoteFiles ? [[dir, remoteFiles]] : [])
+    const listDir = async (remoteDir: string) => {
+      let entries = listings.get(remoteDir)
+      if (!entries) { entries = await client.list(remoteDir); listings.set(remoteDir, entries) }
       return entries
     }
-    for (const { fileName } of backupTasks) {
+    const backedUp: string[] = []
+    for (const fileName of tasks) {
       try {
         const parts = fileName.split('/')
-        let remoteDir = dir
-        let parentExists = true
-        for (const segment of parts.slice(0, -1)) {
-          if (!(await listDirectory(remoteDir)).some((entry) => entry.name === segment && entry.type === FileType.Directory)) {
-            parentExists = false
-            break
-          }
-          remoteDir = normalizeRemotePath(remoteDir, segment)
+        let remoteDir = dir, ok = true
+        for (const seg of parts.slice(0, -1)) {
+          const entries = await listDir(remoteDir)
+          if (!entries.some((e) => e.name === seg && (e.type === FileType.Directory || e.type === FileType.Unknown))) { ok = false; break }
+          remoteDir = normalizeRemotePath(remoteDir, seg)
         }
-        if (!parentExists || !(await listDirectory(remoteDir)).some((entry) => entry.name === parts.at(-1))) continue
-        const localTempPath = path.join(tempDir.path, fileName)
-        const localTempDir = path.dirname(localTempPath)
-        if (!fs.existsSync(localTempDir)) fs.mkdirSync(localTempDir, { recursive: true })
-        const fileDir = path.posix.dirname(fileName)
-        const fileBaseName = path.posix.basename(fileName)
-        const extIndex = fileBaseName.lastIndexOf('.')
-        const name = extIndex > -1 ? fileBaseName.slice(0, extIndex) : fileBaseName
-        const ext = extIndex > -1 ? fileBaseName.slice(extIndex) : ''
-        const backupFileName = `${name}.${timestamp}${ext}`
-        const backupRelativePath = fileDir === '.' ? backupFileName : normalizeRemotePath(fileDir, backupFileName)
-        const sourceRemotePath = normalizeRemotePath(dir, fileName)
-        const backupRemotePath = normalizeRemotePath(dir, backupRelativePath)
+        if (!ok || !(await listDir(remoteDir)).some((e) => e.name === parts.at(-1) && e.type !== FileType.Directory && e.type !== FileType.SymbolicLink)) continue
 
-        await client.downloadTo(localTempPath, sourceRemotePath)
-        await client.uploadFrom(localTempPath, backupRemotePath)
-        backedUpFiles.push(resolveDisplayUrl(alias, backupRemotePath))
+        const localPath = resolveOutDirFile(tempDir.path, fileName)
+        await mkdir(path.dirname(localPath), { recursive: true })
+        const fileDir = path.posix.dirname(fileName), base = path.posix.basename(fileName)
+        const dot = base.lastIndexOf('.')
+        const backupBase = dot > 0 ? `${base.slice(0, dot)}.${timestamp}${base.slice(dot)}` : `${base}.${timestamp}`
+        const backupRemote = normalizeRemotePath(dir, fileDir === '.' ? backupBase : normalizeRemotePath(fileDir, backupBase))
+
+        await client.downloadTo(localPath, normalizeRemotePath(dir, fileName))
+        await client.uploadFrom(localPath, backupRemote)
+        backedUp.push(resolveDisplayUrl(alias, backupRemote))
       } catch (error) {
-        throw new Error(`Failed to back up ${fileName}: ${error instanceof Error ? error.message : String(error)}`, { cause: error })
+        throw new Error(`Failed to back up ${fileName}: ${toError(error).message}`, { cause: error })
       }
     }
-
-    if (backedUpFiles.length > 0) {
-      backupProgressSpinner?.stop()
-      return { title: '备份完成', items: backedUpFiles }
-    }
-    backupProgressSpinner?.warn('未找到可备份的远程文件')
+    if (backedUp.length) { spinner?.stop(); return { title: '备份完成', items: backedUp } }
+    spinner?.warn('未找到可备份的远程文件')
     return null
   } catch (error) {
-    if (backupProgressSpinner) backupProgressSpinner.fail('备份过程中发生错误')
-    else backupSpinner?.fail('备份过程中发生错误')
+    spinner?.fail('备份过程中发生错误')
     throw error
   } finally {
     tempDir.cleanup()

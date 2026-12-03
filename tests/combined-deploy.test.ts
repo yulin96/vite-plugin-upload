@@ -120,3 +120,21 @@ test('combined deployments preserve local artifacts unless both transports compl
     },
   ), { numRuns: 25 })
 })
+
+test('clears pending OSS cleanup state after a failed FTP run so a later build cannot delete stale artifacts', async () => {
+  const { outDir: firstOut } = createUploadFixture({ 'a.js': 'first', 'index.html': 'entry' })
+  const { outDir: secondOut } = createUploadFixture({ 'b.js': 'second', 'index.html': 'entry' })
+  const plugins = createPlugins()
+
+  configure(plugins, firstOut)
+  remote.uploadFrom.mockRejectedValueOnce(new Error('first ftp failed'))
+  for (const plugin of plugins) await hook(plugin.closeBundle).call({} as never)
+  expect(existsSync(join(firstOut, 'a.js'))).toBe(true)
+
+  configure(plugins, secondOut)
+  remote.put.mockResolvedValueOnce({ res: { status: 500 } })
+  remote.uploadFrom.mockResolvedValue(undefined)
+  await expect(hook(plugins[0].closeBundle).call({} as never)).rejects.toThrow('Failed to upload')
+  await hook(plugins[1].closeBundle).call({} as never)
+  expect(existsSync(join(firstOut, 'a.js'))).toBe(true)
+})

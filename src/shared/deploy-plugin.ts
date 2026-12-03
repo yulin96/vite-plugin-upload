@@ -8,35 +8,24 @@ export function createDeployPlugin(
   deploy: (outDir: string) => Promise<void>,
   configure?: (config: UserConfig) => void,
 ) {
-  let buildFailed = false
-  let configured = false
-  let outDir: string | undefined
+  let buildFailed = false, configured = false, outDir: string | undefined
   const isEnabled = () => configured && !buildFailed
   const plugin: Plugin = {
     name,
     apply: 'build',
     enforce: 'post',
-    buildStart() {
-      buildFailed = false
-    },
-    buildEnd(error) {
-      if (error) buildFailed = true
-    },
+    buildStart() { buildFailed = false },
+    buildEnd(error) { if (error) buildFailed = true },
     config(config) {
       if (!open || buildFailed) return
       configured = true
       configure?.(config)
-      return config
     },
-    configResolved(config) {
-      outDir = normalizeSlash(resolve(config.root, config.build.outDir))
-    },
+    configResolved(config) { outDir = normalizeSlash(resolve(config.root, config.build.outDir)) },
     closeBundle: {
       sequential: true,
       order: 'post',
-      async handler() {
-        if (isEnabled() && outDir !== undefined) await deploy(outDir)
-      },
+      async handler() { if (isEnabled() && outDir !== undefined) await deploy(outDir) },
     },
   }
   return { plugin, isEnabled }

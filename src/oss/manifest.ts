@@ -1,52 +1,22 @@
 import { constants } from 'node:fs'
 import { lstat, mkdir, open, stat } from 'node:fs/promises'
-import { dirname, relative, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { mapWithConcurrency } from '../shared/concurrency'
-import type { DebugTimingEntry } from '../shared/deploy-output'
+import { timed, type DebugTimingEntry } from '../shared/deploy-output'
+import { getFileMd5, resolveOutDirFile } from '../shared/fs'
 import type { ManifestPayload, UploadResult, UploadTask } from './types'
-import { getFileMd5 } from './utils/file'
 import { normalizeObjectKey, resolveUploadedFileUrl } from './utils/path'
 
-const createManifestPayload = async (
-  results: UploadResult[],
-  configBase?: string,
-  alias?: string,
-  run?: string | string[],
-  concurrency = 5,
-): Promise<ManifestPayload> => {
-  const files = await mapWithConcurrency(
-    results.filter((result) => result.success),
-    concurrency,
-    async (result) => ({
-      file: result.relativeFilePath,
-      key: result.name,
-      url: resolveUploadedFileUrl(result.relativeFilePath, result.name, configBase, alias),
-      md5: await getFileMd5(result.file),
-    }),
-  )
-  return { version: Date.now(), ...(run === undefined ? {} : { run }), files }
-}
-
-interface DeployManifestOption {
-  results: UploadResult[]
-  fileName: string
-  run?: string | string[]
-  uploadDir: string
-  configBase?: string
-  alias?: string
-  debug: boolean
-  outDir: string
-  concurrency: number
-  resolveOutDirFile: (relativeFilePath: string) => string
-  upload: (task: UploadTask) => Promise<UploadResult>
-}
-
 export const validateManifestFilePath = async (outDir: string, filePath: string): Promise<void> => {
-  let currentPath = resolve(outDir)
-  for (const segment of relative(outDir, filePath).split(sep)) {
-    currentPath = resolve(currentPath, segment)
+  const rel = relative(outDir, filePath)
+  if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    throw new Error('manifest.fileName must resolve inside outDir')
+  }
+  let current = resolve(outDir)
+  for (const segment of rel.split(sep)) {
+    current = resolve(current, segment)
     try {
-      if ((await lstat(currentPath)).isSymbolicLink()) {
+      if ((await lstat(current)).isSymbolicLink()) {
         throw new Error('manifest.fileName must not traverse a symbolic link inside outDir')
       }
     } catch (error) {
@@ -56,58 +26,35 @@ export const validateManifestFilePath = async (outDir: string, filePath: string)
   }
 }
 
-interface DeployManifestResult {
-  result: UploadResult
-  url: string
-  debugEntries: DebugTimingEntry[]
-}
-
-export const deployOssManifest = async (option: DeployManifestOption): Promise<DeployManifestResult> => {
-  const filePath = option.resolveOutDirFile(option.fileName)
+export const deployOssManifest = async (option: {
+  results: UploadResult[]; fileName: string; run?: string | string[]; uploadDir: string
+  configBase?: string; alias?: string; debug: boolean; outDir: string; concurrency: number
+  upload: (task: UploadTask) => Promise<UploadResult>
+}): Promise<{ result: UploadResult; url: string; debugEntries: DebugTimingEntry[] }> => {
+  const filePath = resolveOutDirFile(option.outDir, option.fileName)
   const objectKey = normalizeObjectKey(option.uploadDir, option.fileName)
   const debugEntries: DebugTimingEntry[] = []
-  const generateStartedAt = Date.now()
 
-  const payload = await createManifestPayload(option.results, option.configBase, option.alias, option.run, option.concurrency)
-  await validateManifestFilePath(option.outDir, filePath)
-  await mkdir(dirname(filePath), { recursive: true })
-  await validateManifestFilePath(option.outDir, filePath)
-  const file = await open(filePath, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW)
-  try {
-    await file.writeFile(JSON.stringify(payload, null, 2), 'utf8')
-  } finally {
-    await file.close()
-  }
-  if (option.debug) {
-    debugEntries.push({
-      label: '生成清单文件',
-      durationMs: Date.now() - generateStartedAt,
-      detail: option.fileName,
-      group: '清单处理',
-    })
-  }
+  await timed(debugEntries, '生成清单文件', async () => {
+    const files = await mapWithConcurrency(option.results.filter((r) => r.success), Math.max(option.concurrency, 16), async (r) => ({
+      file: r.relativeFilePath,
+      key: r.name,
+      url: resolveUploadedFileUrl(r.relativeFilePath, r.name, option.configBase, option.alias),
+      md5: await getFileMd5(r.file, r.size),
+    }))
+    const payload: ManifestPayload = { version: Date.now(), ...(option.run === undefined ? {} : { run: option.run }), files }
+    await validateManifestFilePath(option.outDir, filePath)
+    await mkdir(dirname(filePath), { recursive: true })
+    await validateManifestFilePath(option.outDir, filePath)
+    const handle = await open(filePath, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | (constants.O_NOFOLLOW || 0))
+    try { await handle.writeFile(JSON.stringify(payload, null, 2), 'utf8') } finally { await handle.close() }
+  }, { group: '清单处理', detail: option.fileName })
 
-  const fileStats = await stat(filePath)
-  const uploadStartedAt = Date.now()
-  const result = await option.upload({
-    filePath,
-    relativeFilePath: option.fileName,
-    name: objectKey,
-    size: fileStats.size,
-    cacheControl: 'no-cache, no-store, must-revalidate',
-  })
-  if (option.debug && result.success) {
-    debugEntries.push({
-      label: '上传清单文件',
-      durationMs: Date.now() - uploadStartedAt,
-      detail: option.fileName,
-      group: '清单处理',
-    })
-  }
+  const size = (await stat(filePath)).size
+  const result = await timed(debugEntries, '上传清单文件', () =>
+    option.upload({ filePath, relativeFilePath: option.fileName, name: objectKey, size, cacheControl: 'no-cache, no-store, must-revalidate' }),
+  { group: '清单处理', detail: option.fileName })
+  if (!result.success) debugEntries.pop()
 
-  return {
-    result,
-    url: resolveUploadedFileUrl(option.fileName, objectKey, option.configBase, option.alias),
-    debugEntries,
-  }
+  return { result, url: resolveUploadedFileUrl(option.fileName, objectKey, option.configBase, option.alias), debugEntries }
 }

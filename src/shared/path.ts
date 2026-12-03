@@ -1,37 +1,26 @@
-export const normalizeSlash = (value: string): string => value.replace(/\\/g, '/')
+export const normalizeSlash = (v: string): string => v.replaceAll('\\', '/')
 
 export const normalizePathSegments = (...values: Array<string | undefined>): string =>
   values
-    .filter((value): value is string => Boolean(value))
-    .flatMap((value) => normalizeSlash(value).split('/'))
+    .filter((v): v is string => Boolean(v))
+    .flatMap((v) => normalizeSlash(v).split('/'))
     .filter(Boolean)
     .join('/')
 
-const splitUrlLikeBase = (value: string): { prefix: string; path: string } => {
-  const normalized = normalizeSlash(value.trim())
-  const protocolMatch = normalized.match(/^([a-zA-Z][a-zA-Z\d+.-]*:\/\/[^/]+)(.*)$/)
-  if (protocolMatch) {
-    return { prefix: protocolMatch[1], path: protocolMatch[2] || '' }
-  }
-
-  const protocolRelativeMatch = normalized.match(/^(\/\/[^/]+)(.*)$/)
-  if (protocolRelativeMatch) {
-    return { prefix: protocolRelativeMatch[1], path: protocolRelativeMatch[2] || '' }
-  }
-
-  if (normalized.startsWith('/')) {
-    return { prefix: '/', path: normalized }
-  }
-
-  return { prefix: '', path: normalized }
-}
+export const ensureTrailingSlash = (v: string): string => (v && !v.endsWith('/') ? `${v}/` : v)
 
 export const normalizeUrlLikeBase = (base: string): string => {
-  const { prefix, path } = splitUrlLikeBase(base)
-  const normalizedPath = normalizePathSegments(path)
-
-  if (!prefix) return normalizedPath
-  if (!normalizedPath) return prefix
-  if (prefix === '/') return `/${normalizedPath}`
-  return `${prefix}/${normalizedPath}`
+  const s = normalizeSlash(base.trim())
+  const m = s.match(/^([a-zA-Z][a-zA-Z\d+.-]*:\/\/[^/]+|\/\/[^/]+)(.*)$/)
+  const prefix = m ? m[1] : s.startsWith('/') ? '/' : ''
+  const p = normalizePathSegments(m ? m[2] : s)
+  return !prefix ? p : !p ? prefix : prefix === '/' ? `/${p}` : `${prefix}/${p}`
 }
+
+export const formatTimestamp = (d = new Date()): string => {
+  const p = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`
+}
+
+export const compareCodeUnit = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0)
+export const toError = (err: unknown): Error => (err instanceof Error ? err : new Error(String(err)))

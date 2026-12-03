@@ -571,3 +571,11 @@ test('OSS cleanup obeys the switch and leaves the root and skipped files intact'
     },
   ), { numRuns: 30 })
 })
+
+test.each([{ outDir: '' }, { outDir: '   ' }, { accessKeyId: '   ' }, { uploadDir: '   ' }])(
+  'rejects blank OSS option %j before scanning or uploading',
+  async (override) => {
+    await expect(deployOss({ ...deploymentOptions, outDir: 'dist', ...override })).rejects.toThrow('配置错误')
+    expect(ossMock.put).not.toHaveBeenCalled()
+  },
+)

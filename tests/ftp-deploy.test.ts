@@ -210,3 +210,30 @@ test.each([
   expect(ftpMock.list).toHaveBeenCalledTimes(lists ? 1 : 0)
   expect(ftpMock.uploadFrom).toHaveBeenCalledTimes(lists ? 0 : 1)
 })
+
+test.each([
+  { outDir: '' },
+  { outDir: '   ' },
+  { port: Number.NaN },
+  { port: 0 },
+  { port: 65536 },
+  { host: '   ' },
+])('rejects invalid FTP option %j before connecting', async (override) => {
+  await expect(deployFtp({ ...deploymentOptions, outDir: 'dist', ...override })).rejects.toThrow('配置错误')
+  expect(ftpMock.constructor).not.toHaveBeenCalled()
+})
+
+test('deduplicates concurrent remote directory creation across workers', async () => {
+  const { outDir } = createUploadFixture({ 'nested/a.js': 'a', 'nested/b.js': 'b', 'nested/c.js': 'c', 'nested/d.js': 'd' })
+  const dirCreated = deferred()
+  const releaseDir = deferred()
+  ftpMock.ensureDir.mockImplementation(async (dir: string) => {
+    if (dir === 'nested') { dirCreated.resolve(); await releaseDir.promise }
+  })
+  const deployment = deployFtp({ ...deploymentOptions, outDir, concurrency: 4 })
+  await dirCreated.promise
+  releaseDir.resolve()
+  expect((await deployment).success).toBe(true)
+  expect(ftpMock.ensureDir.mock.calls.filter(([dir]) => dir === 'nested')).toHaveLength(1)
+  expect(ftpMock.cd).toHaveBeenCalledWith('/assets/nested')
+})

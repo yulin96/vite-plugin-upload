@@ -1,28 +1,21 @@
+import { ensureTrailingSlash, normalizePathSegments, normalizeSlash, normalizeUrlLikeBase } from '../../shared/path'
 import type { ManifestConfig } from '../types'
-import { normalizePathSegments, normalizeSlash, normalizeUrlLikeBase } from '../../shared/path'
 
-export { normalizePathSegments, normalizeSlash, normalizeUrlLikeBase } from '../../shared/path'
+export { ensureTrailingSlash, normalizePathSegments, normalizeSlash, normalizeUrlLikeBase }
 
-const DEFAULT_MANIFEST_FILE_NAME = 'oss-manifest.json'
-
-export const ensureTrailingSlash = (value: string): string => {
-  if (!value || value.endsWith('/')) return value
-  return `${value}/`
-}
+const DEFAULT_MANIFEST = 'oss-manifest.json'
 
 export const normalizeOssUrlBase = (base: string): [path: string, suffix: string] => {
-  const [path, suffix = ''] = base.trim().split(/([?#].*)/s, 2)
-  return [normalizeUrlLikeBase(path), suffix]
+  const [p, suffix = ''] = base.trim().split(/([?#].*)/s, 2)
+  return [normalizeUrlLikeBase(p), suffix]
 }
 
-export const normalizeObjectKey = (targetDir: string, relativeFilePath: string): string =>
-  normalizePathSegments(targetDir.trim(), relativeFilePath)
+export const normalizeObjectKey = (targetDir: string, rel: string): string => normalizePathSegments(targetDir.trim(), rel)
 
 export const normalizeManifestFileName = (fileName?: string): string => {
-  const value = normalizeSlash(fileName === undefined ? DEFAULT_MANIFEST_FILE_NAME : fileName.trim())
+  const value = normalizeSlash(fileName === undefined ? DEFAULT_MANIFEST : fileName.trim())
   const segments = value.split('/')
-  const isAbsolutePath = value.startsWith('/') || value.startsWith('//') || /^[a-zA-Z]:\//.test(value)
-  if (isAbsolutePath || segments.some((segment) => segment === '.' || segment === '..')) {
+  if (value.startsWith('/') || /^[a-zA-Z]:/.test(value) || value.includes('\0') || segments.some((s) => s === '.' || s === '..')) {
     throw new Error('manifest.fileName must be a relative path inside outDir without "." or ".." segments')
   }
   const normalized = segments.filter(Boolean).join('/')
@@ -30,53 +23,24 @@ export const normalizeManifestFileName = (fileName?: string): string => {
   return normalized
 }
 
-export const resolveManifestFileName = (manifest: ManifestConfig): string | null => {
-  if (!manifest) return null
-  if (manifest === true) return DEFAULT_MANIFEST_FILE_NAME
-  return normalizeManifestFileName(manifest.fileName)
-}
+export const resolveManifestFileName = (manifest: ManifestConfig): string | null =>
+  !manifest ? null : manifest === true ? DEFAULT_MANIFEST : normalizeManifestFileName(manifest.fileName)
 
-export const encodeUrlPath = (path: string): string =>
-  normalizePathSegments(path)
-    .split('/')
-    .map((segment) => encodeURIComponent(segment))
-    .join('/')
+export const encodeUrlPath = (p: string): string => normalizePathSegments(p).split('/').map(encodeURIComponent).join('/')
 
-export const joinUrlPath = (base: string, path: string): string => {
+export const joinUrlPath = (base: string, p: string): string => {
   const [basePath, suffix] = normalizeOssUrlBase(base)
-  return `${basePath.replace(/\/+$/, '')}/${encodeUrlPath(path)}${suffix}`
+  return `${basePath.replace(/\/+$/, '')}/${encodeUrlPath(p)}${suffix}`
 }
 
-export const resolveUploadedFileUrl = (
-  relativeFilePath: string,
-  objectKey: string,
-  configBase?: string,
-  alias?: string,
-): string => {
-  if (configBase?.trim()) return joinUrlPath(configBase, relativeFilePath)
-  if (alias?.trim()) return joinUrlPath(alias, objectKey)
-  return objectKey
-}
+export const resolveUploadedFileUrl = (rel: string, objectKey: string, configBase?: string, alias?: string): string =>
+  configBase?.trim() ? joinUrlPath(configBase, rel) : alias?.trim() ? joinUrlPath(alias, objectKey) : objectKey
 
-export const resolveRemoteManifestUrl = (
-  fileName: string,
-  uploadDir: string,
-  configBase?: string,
-  alias?: string,
-): string => {
-  const objectKey = normalizeObjectKey(uploadDir, fileName)
-  const value = resolveUploadedFileUrl(fileName, objectKey, configBase, alias)
-
-  let url: URL
+export const resolveRemoteManifestUrl = (fileName: string, uploadDir: string, configBase?: string, alias?: string): string => {
+  const value = resolveUploadedFileUrl(fileName, normalizeObjectKey(uploadDir, fileName), configBase, alias)
   try {
-    url = new URL(value)
-  } catch {
-    throw new Error('OSS manifest HTML injection requires an absolute http(s) configBase or alias URL')
-  }
-
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-    throw new Error('OSS manifest HTML injection requires an absolute http(s) configBase or alias URL')
-  }
-
-  return url.href
+    const url = new URL(value)
+    if (url.protocol === 'http:' || url.protocol === 'https:') return url.href
+  } catch {}
+  throw new Error('OSS manifest HTML injection requires an absolute http(s) configBase or alias URL')
 }

@@ -164,3 +164,13 @@ test('recovers uploading and HTML injection after a failed build', async () => {
   await hook(plugin.closeBundle).call({} as never)
   expect(deployOss).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ outDir: resolve('/project', 'dist').replaceAll('\\', '/') }))
 })
+
+test('ignores HTML comments and custom head-like tags when injecting manifest meta', () => {
+  const plugin = vitePluginDeployOss({ ...options, open: true, manifest: true })
+  hook(plugin.config).call({} as never, { base: '/' }, { command: 'build', mode: 'production' })
+  const transform = hook(plugin.transformIndexHtml)
+  const html = '<!-- <head> --><head-custom></head-custom><head><title>Real</title></head>'
+  const result = transform.call({} as never, html, {} as never) as string
+  expect(result).toContain('<!-- <head> --><head-custom></head-custom><head>\n  <meta name="vite-plugin-upload-manifest"')
+  expect(result.match(/vite-plugin-upload-manifest/g)).toHaveLength(1)
+})
