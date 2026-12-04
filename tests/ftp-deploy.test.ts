@@ -237,3 +237,30 @@ test('deduplicates concurrent remote directory creation across workers', async (
   expect(ftpMock.ensureDir.mock.calls.filter(([dir]) => dir === 'nested')).toHaveLength(1)
   expect(ftpMock.cd).toHaveBeenCalledWith('/assets/nested')
 })
+
+test('defaults FTP concurrency to 4 when omitted', async () => {
+  const { outDir } = createUploadFixture(Object.fromEntries(
+    Array.from({ length: 6 }, (_, i) => [`file-${i}.js`, 'asset']),
+  ))
+  const fullWindow = deferred()
+  const release = deferred()
+  const activeClients = new Set<unknown>()
+  let peak = 0
+  ftpMock.uploadFrom.mockImplementation(async function (this: unknown) {
+    activeClients.add(this)
+    peak = Math.max(peak, activeClients.size)
+    if (activeClients.size === 4) fullWindow.resolve()
+    await release.promise
+    activeClients.delete(this)
+  })
+  const { concurrency: _omitted, ...optionsWithoutConcurrency } = deploymentOptions
+  const deployment = deployFtp({ ...optionsWithoutConcurrency, outDir })
+  await fullWindow.promise
+  try {
+    expect(ftpMock.uploadFrom).toHaveBeenCalledTimes(4)
+  } finally { release.resolve() }
+  expect(await deployment).toMatchObject({ success: true, totalFiles: 6, failedCount: 0 })
+  expect(peak).toBe(4)
+  expect(ftpMock.access).toHaveBeenCalledTimes(4)
+  expect(ftpMock.close).toHaveBeenCalledTimes(4)
+})

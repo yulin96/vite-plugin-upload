@@ -36,7 +36,7 @@ export const deployFtp = async (option: DeployFtpOption): Promise<DeployFtpResul
   const {
     open = true, outDir: optOutDir = 'dist', uploadPath = '', singleBack = false, singleBackFiles = ['index.html'],
     showBackFile = false, showUploadedFiles = false, debug = false, maxRetries = 3, retryDelay = 1000,
-    autoUpload = false, fancy = true, failOnError = true, concurrency = 8,
+    autoUpload = false, fancy = true, failOnError = true, concurrency = 4,
   } = safe
   const outDir = normalizeSlash(path.resolve(optOutDir))
   if (!open) return { success: true, targets: [], outDir, totalFiles: 0, failedCount: 0 }
