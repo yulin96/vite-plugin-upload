@@ -1,18 +1,17 @@
 import oss from 'ali-oss'
 import chalk from 'chalk'
-import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises'
-import { dirname, resolve } from 'node:path'
+import { unlink } from 'node:fs/promises'
+import { resolve } from 'node:path'
 import {
   finishDeployDisplay, logDeployError, prepareLocalFiles, printUploadedFiles, renderDeploymentStart, timed, uploadTotals, type DebugTimingEntry,
 } from '../shared/deploy-output'
-import { removeEmptyDirectories, resolveOutDirFile, scanOutputDirectory } from '../shared/fs'
+import { removeEmptyDirectories, resolveOutDirFile } from '../shared/fs'
 import { toError } from '../shared/path'
 import { getLogSymbol, type TerminalRow } from '../shared/terminal'
 import { TerminalReporter } from '../shared/terminal-reporter'
 import { runUploadWithRetry, uploadBatch } from '../shared/upload-batch'
 import { isHtmlFile } from '../shared/upload-queue'
-import { injectManifestMeta, resolveBrowserEntry, writeGeneratedHtml } from './html'
-import { createManifestContents, deployOssManifest, validateManifestFilePath } from './manifest'
+import { createManifestContents, deployOssManifest, prepareManifestResources } from './manifest'
 import type { DeployOssOption, DeployOssResult, UploadResult, UploadTask } from './types'
 import { normalizeObjectKey, normalizeOssUrlBase, normalizePathSegments, normalizeSlash, resolveManifests, resolveRemoteManifestUrl } from './utils/path'
 
@@ -50,40 +49,13 @@ export const deployOss = async (option: DeployOssOption): Promise<DeployOssResul
   const reporter = new TerminalReporter({ fancy })
   const startTime = Date.now()
   const debugEntries: DebugTimingEntry[] = []
-  const pageUrls = new Map<string, string>()
+  const publicUrl = (fileName: string) => resolveRemoteManifestUrl(fileName, normalizedUploadDir, configBase, normalizedAlias)
 
   let files: string[]
   try {
-    files = await timed(debugEntries, '扫描本地文件', async () => {
-      const scanned = scanOutputDirectory(resolvedOutDir, 'OSS', {
-        includeDotFiles: false, ignore: effectiveSkip, excludeFiles: new Set(manifests.map(({ fileName }) => fileName)),
-      })
-      const generated = new Set(manifests.flatMap(({ entry }) => entry?.generate ? [entry.path] : []))
-      for (const { fileName, run, entry } of manifests) {
-        await validateManifestFilePath(resolvedOutDir, resolveOutDirFile(resolvedOutDir, fileName))
-        if (!entry) continue
-        const path = resolveOutDirFile(resolvedOutDir, entry.path)
-        await validateManifestFilePath(resolvedOutDir, path, entry.field)
-        const url = resolveRemoteManifestUrl(fileName, normalizedUploadDir, configBase, normalizedAlias)
-        if (entry.generate) {
-          const { target, href } = resolveBrowserEntry(entry.path, run)
-          if (!scanned.includes(target) || generated.has(target)) {
-            throw new Error(`manifest.run must point to an existing output file: ${target}`)
-          }
-          await mkdir(dirname(path), { recursive: true })
-          await validateManifestFilePath(resolvedOutDir, path, entry.field)
-          await writeGeneratedHtml(path, url, href)
-        } else {
-          if (!scanned.includes(entry.path)) throw new Error(`manifest.html was not found in outDir: ${entry.path}`)
-          const original = await readFile(path, 'utf8')
-          const updated = injectManifestMeta(original, url)
-          if (updated === undefined) throw new Error(`manifest.html is missing a <head>: ${entry.path}`)
-          if (original !== updated) await writeFile(path, updated, 'utf8')
-        }
-        pageUrls.set(fileName, resolveRemoteManifestUrl(entry.path, normalizedUploadDir, configBase, normalizedAlias))
-      }
-      return [...new Set([...scanned, ...generated])]
-    }, { group: '前置操作', detail: (list) => `${list.length} 个文件` })
+    files = await timed(debugEntries, '扫描本地文件', () =>
+      prepareManifestResources(resolvedOutDir, manifests, effectiveSkip, publicUrl),
+    { group: '前置操作', detail: (list) => `${list.length} 个文件` })
   } catch (error) {
     const err = toError(error)
     console.log(`${getLogSymbol('danger')} ${err.message}`)
@@ -154,7 +126,7 @@ export const deployOss = async (option: DeployOssOption): Promise<DeployOssResul
       const contents = await timed(debugEntries, '计算清单校验值', () =>
         createManifestContents(results, concurrency, configBase, normalizedAlias), { group: '清单处理' })
       completedResults = finalResults
-      for (const { fileName, run } of manifests) {
+      for (const { fileName, run, entry } of manifests) {
         const deployed = await deployOssManifest({
           payload: { ...contents, run }, fileName,
           uploadDir: normalizedUploadDir, configBase, alias: normalizedAlias, outDir: resolvedOutDir,
@@ -168,8 +140,7 @@ export const deployOss = async (option: DeployOssOption): Promise<DeployOssResul
           : client.generateObjectUrl(deployed.result.name)
         manifestUrls.push(manifestUrl)
         manifestRows.push({ label: '清单', value: chalk.cyan(manifestUrl) })
-        const pageUrl = pageUrls.get(fileName)
-        if (pageUrl) manifestRows.push({ label: '网页', value: chalk.cyan(pageUrl) })
+        if (entry) manifestRows.push({ label: '网页', value: chalk.cyan(publicUrl(entry.path)) })
       }
     } else if (manifests.length && failedFiles) {
       console.warn(`${getLogSymbol('warning')} 有文件上传失败，已跳过清单文件`)

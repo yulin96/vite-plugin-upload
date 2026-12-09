@@ -5,7 +5,9 @@ import type OSS from 'ali-oss'
 import { stripVTControlCharacters } from 'node:util'
 import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { build } from 'vite'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
+import vitePluginDeployOss from '../src/oss'
 import { deployOss } from '../src/oss/deploy'
 import { createUploadFixture, deferred, uploadPathFor } from './helpers/upload'
 
@@ -169,6 +171,29 @@ test('prints the complete OSS object URL for each manifest without a configured 
   expect(result.manifestUrls).toEqual(urls)
   const log = stripVTControlCharacters(vi.mocked(console.log).mock.calls.flat().join('\n'))
   for (const url of urls) expect(log).toContain(`清单  ${url}`)
+})
+
+test('a Vite build generates HTML and relative manifests with OSS upload disabled', async () => {
+  const { outDir: root } = createUploadFixture({ 'index.html': '<!doctype html><html><head></head><body>App</body></html>' })
+  await build({ root, configFile: false, logLevel: 'silent', plugins: [vitePluginDeployOss({
+    ...deploymentOptions, accessKeyId: '', accessKeySecret: '', bucket: '', alias: undefined, open: false, localManifests: true,
+    manifest: [
+      { fileName: 'capture.json', html: 'index.html', run: './index.html' },
+      { fileName: 'screen.json', generateHtml: 'dp/index.html', run: './index.html#/screen' },
+    ],
+  })] })
+  const dist = join(root, 'dist')
+  const capture = JSON.parse(readFileSync(join(dist, 'capture.json'), 'utf8'))
+  const screen = JSON.parse(readFileSync(join(dist, 'screen.json'), 'utf8'))
+  expect(screen).toEqual({ ...capture, run: './index.html#/screen' })
+  expect(readFileSync(join(dist, 'index.html'), 'utf8')).toContain('name="vite-plugin-upload-manifest" content="capture.json"')
+  const screenHtml = readFileSync(join(dist, 'dp/index.html'), 'utf8')
+  expect(screenHtml).toContain('name="vite-plugin-upload-manifest" content="../screen.json"')
+  expect(screenHtml).toContain('content="0; url=../index.html#/screen"')
+  expect(screen.files).toContainEqual({
+    file: 'dp/index.html', key: 'dp/index.html', url: './dp/index.html', md5: createHash('md5').update(screenHtml).digest('hex'),
+  })
+  expect(ossMock.put).not.toHaveBeenCalled()
 })
 
 test('rejects two manifest URLs for one HTML entry before uploading', async () => {

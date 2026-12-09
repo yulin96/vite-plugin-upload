@@ -25,9 +25,10 @@ export interface vitePluginDeployOssOption
   partSize?: number
   multipartConcurrency?: number
   manifest?: ManifestConfig
+  localManifests?: boolean
 }
 
-export interface DeployOssOption extends vitePluginDeployOssOption { outDir?: string }
+export interface DeployOssOption extends Omit<vitePluginDeployOssOption, 'localManifests'> { outDir?: string }
 
 export interface DeployOssResult {
   success: boolean
