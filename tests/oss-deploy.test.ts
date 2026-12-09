@@ -112,12 +112,11 @@ test('uploads one resource set and prints each manifest mapped to an output HTML
   }
   const log = stripVTControlCharacters(consoleLog.mock.calls.flat().join('\n'))
   expect(log).toContain(`清单  ${captureUrl}`)
-  expect(log).toContain('网页  https://oss.example.com/assets/index.html')
   expect(log).toContain(`清单  ${screenUrl}`)
-  expect(log).toContain('网页  https://oss.example.com/assets/dp/index.html')
+  expect(log).not.toContain('网页  ')
 })
 
-test('generates and regenerates an HTML entry from run and logs both public addresses', async () => {
+test('generates and regenerates an HTML entry from run and logs the manifest URL', async () => {
   const { outDir } = createUploadFixture({ 'index.html': '<html><head></head></html>' })
   const alias = 'https://oss.example.com'
   const url = `${alias}/assets/screen.json`
@@ -149,7 +148,8 @@ test('generates and regenerates an HTML entry from run and logs both public addr
   }
 
   const log = stripVTControlCharacters(consoleLog.mock.calls.flat().join('\n'))
-  expect(log).toContain(`清单  ${url}\n    网页  ${browserUrl}`)
+  expect(log).toContain(`清单  ${url}`)
+  expect(log).not.toContain('网页  ')
 })
 
 test('leaves an existing app page untouched if generateHtml points to it', async () => {
@@ -176,9 +176,9 @@ test('prints the complete OSS object URL for each manifest without a configured 
 test('a Vite build generates HTML and relative manifests with OSS upload disabled', async () => {
   const { outDir: root } = createUploadFixture({ 'index.html': '<!doctype html><html><head></head><body>App</body></html>' })
   await build({ root, configFile: false, logLevel: 'silent', plugins: [vitePluginDeployOss({
-    ...deploymentOptions, accessKeyId: '', accessKeySecret: '', bucket: '', alias: undefined, open: false, localManifests: true,
+    ...deploymentOptions, accessKeyId: '', accessKeySecret: '', bucket: '', alias: undefined,
     manifest: [
-      { fileName: 'capture.json', html: 'index.html', run: './index.html' },
+      { fileName: 'capture.json', run: './index.html' },
       { fileName: 'screen.json', generateHtml: 'dp/index.html', run: './index.html#/screen' },
     ],
   })] })

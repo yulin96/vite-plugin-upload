@@ -16,20 +16,24 @@ export default function vitePluginDeployOss(
   option: vitePluginDeployOssOption,
   onDeployed?: (result: DeployOssResult) => void | Promise<void>,
 ): Plugin {
-  const { localManifests = false, ...deployOptions } = option || {}
-  const { open = false, configBase, alias, manifest, uploadDir } = deployOptions
+  const { open = false, configBase, alias, manifest, uploadDir } = option || {}
   const viteBase = ensureTrailingSlash(normalizeOssUrlBase(configBase ?? '')[0])
-  const manifests = open || localManifests ? resolveManifests(manifest) : []
+  const manifestConfig = Array.isArray(manifest) ? manifest.map((entry, index) =>
+    index === 0 && entry.html === undefined && entry.generateHtml === undefined
+      ? { ...entry, html: 'index.html' }
+      : entry,
+  ) : manifest
+  const manifests = resolveManifests(manifestConfig)
   const manifestUrl = open && manifests.length && manifests.every(({ entry }) => !entry)
     ? resolveRemoteManifestUrl(manifests[0].fileName, uploadDir, configBase, alias)
     : null
   let outputWritten = false
   const { plugin, isEnabled } = createDeployPlugin(
     'vite-plugin-deploy-oss',
-    open || (localManifests && manifests.length > 0),
+    open || manifests.length > 0,
     async (outDir) => {
       if (open) {
-        const result = await deployOss({ ...deployOptions, outDir })
+        const result = await deployOss({ ...option, manifest: manifestConfig, outDir })
         await onDeployed?.(result)
       } else if (outputWritten) {
         const { writeLocalManifests } = await import('./manifest')

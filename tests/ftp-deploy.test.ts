@@ -1,6 +1,7 @@
 import fc from 'fast-check'
 import fs from 'node:fs'
 import { join } from 'node:path'
+import { stripVTControlCharacters } from 'node:util'
 import { beforeEach, expect, test, vi } from 'vitest'
 import { deployFtp } from '../src/ftp/deploy'
 import { createUploadFixture, deferred, uploadPathFor } from './helpers/upload'
@@ -41,6 +42,28 @@ const deploymentOptions = {
   host: 'example.com', user: 'user', password: 'password', uploadPath: '/assets',
   autoUpload: true, fancy: false, concurrency: 1, maxRetries: 1, retryDelay: 0,
 }
+
+test.each([true, false])('lists uploaded page URLs with manifest mapping=%s', async (mapped) => {
+  const meta = '<meta name="vite-plugin-upload-manifest" content="oss-manifest.json">'
+  const { outDir } = createUploadFixture({
+    'index.html': mapped ? meta : '',
+    'dp/index.html': mapped ? meta : '',
+    'clear.html': '',
+    'demo page.html': mapped ? meta : '',
+    'assets/app.js': 'app',
+  })
+  const base = 'https://events.example.com/mvp/photowall/'
+  const result = await deployFtp({ ...deploymentOptions, outDir, alias: 'https://events.example.com', uploadPath: '/mvp/photowall' })
+  expect(result).toMatchObject({ success: true, totalFiles: 5 })
+  const logs = stripVTControlCharacters(vi.mocked(console.log).mock.calls.flat().join('\n'))
+  const rows = logs.split('\n').map((line) => line.trim()).filter((line) => line.startsWith('访问  '))
+  expect(rows).toEqual([
+    `访问  ${base}`,
+    ...(mapped ? [] : [`访问  ${base}clear.html`]),
+    `访问  ${base}demo%20page.html`,
+    `访问  ${base}dp/`,
+  ])
+})
 
 test('rejects an empty FTP outDir before connecting and respects failOnError', async () => {
   const { outDir } = createUploadFixture()

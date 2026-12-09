@@ -12,7 +12,7 @@ import { TerminalReporter } from '../shared/terminal-reporter'
 import { runUploadWithRetry, uploadBatch, type UploadWorker } from '../shared/upload-batch'
 import { createBackupFile, createSingleBackup, renderBackupPanel } from './backup'
 import type { DeployFtpOption, DeployFtpResult, DeployTargetResult, FtpConfig, FtpConnectConfig, ValidFtpConfig } from './types'
-import { getFtpUploadFiles, normalizeFtpUploadPath, normalizeRemotePath, resolveDisplayUrl } from './utils/file'
+import { getFtpUploadFiles, normalizeFtpUploadPath, normalizeRemotePath, resolveFtpPageUrls } from './utils/file'
 
 interface LocalFile { filePath: string; relativeFilePath: string; size: number; error?: Error }
 interface FtpUploadTask extends LocalFile { name: string }
@@ -204,10 +204,10 @@ export const deployFtp = async (option: DeployFtpOption): Promise<DeployFtpResul
       const { results, debugEntries: uploadDebug } = await uploadFiles(connectConfig, targetDir, preflightClient)
       if (debug) debugEntries.push(...uploadDebug)
       const totals = uploadTotals(results)
-      const accessUrl = normalizedAlias ? resolveDisplayUrl(normalizedAlias, targetDir) : ''
+      const pageUrls = await resolveFtpPageUrls(normalizedAlias, targetDir, results)
       finishDeployDisplay(results, totals, startTime, {
         showUploadedFiles, debug, debugEntries,
-        extraRows: accessUrl ? [{ label: '访问', value: chalk.cyan(accessUrl) }] : undefined,
+        extraRows: pageUrls.map((url) => ({ label: '访问', value: chalk.cyan(url) })),
       })
       return { name: resultName, totalFiles: results.length, failedCount: totals.failedCount }
     } catch (error) {

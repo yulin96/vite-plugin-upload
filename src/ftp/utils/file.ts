@@ -5,8 +5,9 @@ import path from 'node:path'
 import type { Readable } from 'node:stream'
 import yazl from 'yazl'
 import { scanOutputDirectory, walkDirectory } from '../../shared/fs'
-import { normalizePathSegments, normalizeSlash, normalizeUrlLikeBase, toError } from '../../shared/path'
-import type { TempDir } from '../types'
+import { compareCodeUnit, normalizePathSegments, normalizeSlash, normalizeUrlLikeBase, toError } from '../../shared/path'
+import { isHtmlFile } from '../../shared/upload-queue'
+import type { TempDir, UploadResult } from '../types'
 
 export const normalizeFtpUploadPath = (targetPath: string): string => {
   const normalized = normalizePathSegments(targetPath.trim())
@@ -23,6 +24,26 @@ export const resolveDisplayUrl = (alias: string | undefined, targetPath: string)
   if (!alias) return target
   const base = normalizeUrlLikeBase(alias).replace(/\/+$/, ''), rel = normalizePathSegments(target)
   return !rel ? base : base ? `${base}/${rel}` : `/${rel}`
+}
+
+export async function resolveFtpPageUrls(alias: string, targetDir: string, results: UploadResult[]): Promise<string[]> {
+  if (!alias) return []
+  const pages = results.filter(({ relativeFilePath }) => isHtmlFile(relativeFilePath))
+  if (!pages.length) return [resolveDisplayUrl(alias, targetDir)]
+
+  const mapped = (await Promise.all(pages.map(async (page) => {
+    const html = await fs.promises.readFile(page.file, 'utf8').catch(() => '')
+    return html.includes('<meta name="vite-plugin-upload-manifest"') ? page : null
+  }))).filter((page) => page !== null)
+
+  return (mapped.length ? mapped : pages)
+    .filter(({ success }) => success)
+    .sort((a, b) => Number(b.relativeFilePath === 'index.html') - Number(a.relativeFilePath === 'index.html')
+      || compareCodeUnit(a.relativeFilePath, b.relativeFilePath))
+    .map(({ name }) => {
+      const encoded = name.split('/').map(encodeURIComponent).join('/')
+      return resolveDisplayUrl(alias, encoded).replace(/\/index\.html$/, '/')
+    })
 }
 
 export const getFtpUploadFiles = (outDir: string): string[] =>

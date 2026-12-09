@@ -126,7 +126,7 @@ export const deployOss = async (option: DeployOssOption): Promise<DeployOssResul
       const contents = await timed(debugEntries, '计算清单校验值', () =>
         createManifestContents(results, concurrency, configBase, normalizedAlias), { group: '清单处理' })
       completedResults = finalResults
-      for (const { fileName, run, entry } of manifests) {
+      for (const { fileName, run } of manifests) {
         const deployed = await deployOssManifest({
           payload: { ...contents, run }, fileName,
           uploadDir: normalizedUploadDir, configBase, alias: normalizedAlias, outDir: resolvedOutDir,
@@ -140,7 +140,6 @@ export const deployOss = async (option: DeployOssOption): Promise<DeployOssResul
           : client.generateObjectUrl(deployed.result.name)
         manifestUrls.push(manifestUrl)
         manifestRows.push({ label: '清单', value: chalk.cyan(manifestUrl) })
-        if (entry) manifestRows.push({ label: '网页', value: chalk.cyan(publicUrl(entry.path)) })
       }
     } else if (manifests.length && failedFiles) {
       console.warn(`${getLogSymbol('warning')} 有文件上传失败，已跳过清单文件`)
