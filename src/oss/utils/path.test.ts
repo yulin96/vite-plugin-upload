@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest'
-import { normalizeManifestFileName, resolveManifestFileName, resolveRemoteManifestUrl, resolveUploadedFileUrl } from './path'
+import { normalizeManifestFileName, resolveManifests, resolveRemoteManifestUrl, resolveUploadedFileUrl } from './path'
 
 test.each(['../outside.json', 'nested/../../outside.json', '/tmp/outside.json', 'C:\\outside.json', 'C:outside.json', 'a\0b.json', './manifest.json', '', '   '])(
   'rejects unsafe manifest path %j', (name) => {
@@ -9,9 +9,9 @@ test.each(['../outside.json', 'nested/../../outside.json', '/tmp/outside.json', 
 
 test('normalizes nested manifest paths and handles disabled/default manifests', () => {
   expect(normalizeManifestFileName(' metadata\\nested//manifest.json ')).toBe('metadata/nested/manifest.json')
-  expect(resolveManifestFileName(false)).toBeNull()
-  expect(resolveManifestFileName(true)).toBe('oss-manifest.json')
-  expect(resolveManifestFileName({})).toBe('oss-manifest.json')
+  expect(resolveManifests(false)).toEqual([])
+  expect(resolveManifests(true)).toEqual([{ fileName: 'oss-manifest.json' }])
+  expect(resolveManifests({})).toEqual([{ fileName: 'oss-manifest.json' }])
 })
 
 test('prefers configBase and encodes path segments exactly once', () => {

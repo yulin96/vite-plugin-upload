@@ -28,7 +28,7 @@ test('renders compact modern deployment lines without zero-retry noise or wrappe
       [{ success: true, file: 'a', relativeFilePath: 'a.js', name: '/site/a.js', size: 1536, retries: 0 }],
       { uploadedBytes: 1536, retryCount: 0, failedCount: 0 },
       0.18,
-      { label: '访问', value: url },
+      [{ label: '访问', value: url }],
     ),
   )
   expect(result).toContain('180ms')

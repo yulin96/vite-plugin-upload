@@ -3,8 +3,8 @@ import type { CommonDeployOption, UploadResult } from '../shared/deploy-output'
 
 export type { UploadResult }
 
-export interface ManifestOption { fileName?: string; run?: string | string[] }
-export type ManifestConfig = boolean | ManifestOption | undefined
+export interface ManifestOption { fileName?: string; run?: string | string[]; html?: string; generateHtml?: string }
+export type ManifestConfig = boolean | ManifestOption | ManifestOption[] | undefined
 
 export interface vitePluginDeployOssOption
   extends CommonDeployOption, Omit<oss.Options, 'accessKeyId' | 'accessKeySecret' | 'bucket' | 'region'> {
@@ -37,6 +37,7 @@ export interface DeployOssResult {
   uploadedBytes: number
   retryCount: number
   manifestUrl?: string
+  manifestUrls?: string[]
 }
 
 export interface UploadTask {

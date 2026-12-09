@@ -207,7 +207,7 @@ export const deployFtp = async (option: DeployFtpOption): Promise<DeployFtpResul
       const accessUrl = normalizedAlias ? resolveDisplayUrl(normalizedAlias, targetDir) : ''
       finishDeployDisplay(results, totals, startTime, {
         showUploadedFiles, debug, debugEntries,
-        extraRow: accessUrl ? { label: '访问', value: chalk.cyan(accessUrl), preserveValue: true } : undefined,
+        extraRows: accessUrl ? [{ label: '访问', value: chalk.cyan(accessUrl) }] : undefined,
       })
       return { name: resultName, totalFiles: results.length, failedCount: totals.failedCount }
     } catch (error) {

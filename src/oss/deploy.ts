@@ -1,19 +1,20 @@
 import oss from 'ali-oss'
 import chalk from 'chalk'
-import { unlink } from 'node:fs/promises'
-import { resolve } from 'node:path'
+import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises'
+import { dirname, resolve } from 'node:path'
 import {
   finishDeployDisplay, logDeployError, prepareLocalFiles, printUploadedFiles, renderDeploymentStart, timed, uploadTotals, type DebugTimingEntry,
 } from '../shared/deploy-output'
 import { removeEmptyDirectories, resolveOutDirFile, scanOutputDirectory } from '../shared/fs'
 import { toError } from '../shared/path'
-import { getLogSymbol } from '../shared/terminal'
+import { getLogSymbol, type TerminalRow } from '../shared/terminal'
 import { TerminalReporter } from '../shared/terminal-reporter'
 import { runUploadWithRetry, uploadBatch } from '../shared/upload-batch'
 import { isHtmlFile } from '../shared/upload-queue'
-import { deployOssManifest, validateManifestFilePath } from './manifest'
+import { injectManifestMeta, resolveBrowserEntry, writeGeneratedHtml } from './html'
+import { createManifestContents, deployOssManifest, validateManifestFilePath } from './manifest'
 import type { DeployOssOption, DeployOssResult, UploadResult, UploadTask } from './types'
-import { normalizeObjectKey, normalizeOssUrlBase, normalizePathSegments, normalizeSlash, resolveManifestFileName } from './utils/path'
+import { normalizeObjectKey, normalizeOssUrlBase, normalizePathSegments, normalizeSlash, resolveManifests, resolveRemoteManifestUrl } from './utils/path'
 
 export const deployOss = async (option: DeployOssOption): Promise<DeployOssResult> => {
   const raw = option || ({} as DeployOssOption)
@@ -38,24 +39,50 @@ export const deployOss = async (option: DeployOssOption): Promise<DeployOssResul
   if (!Number.isFinite(multipartThreshold) || multipartThreshold <= 0) errors.push('multipartThreshold must be > 0')
   if (!Number.isInteger(partSize) || partSize < 100 * 1024) errors.push('partSize must be an integer >= 102400')
   if (!Number.isInteger(multipartConcurrency) || multipartConcurrency < 1) errors.push('multipartConcurrency must be >= 1')
-  let manifestFileName: string | null = null
-  try { manifestFileName = resolveManifestFileName(manifest) } catch (e) { errors.push(toError(e).message) }
+  let manifests: ReturnType<typeof resolveManifests> = []
+  try { manifests = resolveManifests(manifest) } catch (e) { errors.push(toError(e).message) }
   if (errors.length) throw new Error(`vite-plugin-deploy-oss 配置错误:\n${errors.map((e) => `  - ${e}`).join('\n')}`)
 
   const normalizedUploadDir = normalizePathSegments(uploadDir)
   const normalizedAlias = alias ? normalizeOssUrlBase(alias).join('') : undefined
-  const effectiveAutoDelete = manifestFileName ? false : autoDelete
-  const effectiveSkip = manifestFileName ? [] : Array.isArray(skip) ? skip : [skip]
+  const effectiveAutoDelete = manifests.length ? false : autoDelete
+  const effectiveSkip = manifests.length ? [] : Array.isArray(skip) ? skip : [skip]
   const reporter = new TerminalReporter({ fancy })
   const startTime = Date.now()
   const debugEntries: DebugTimingEntry[] = []
+  const pageUrls = new Map<string, string>()
 
   let files: string[]
   try {
     files = await timed(debugEntries, '扫描本地文件', async () => {
-      const scanned = scanOutputDirectory(resolvedOutDir, 'OSS', { includeDotFiles: false, ignore: effectiveSkip, excludeFile: manifestFileName })
-      if (manifestFileName) await validateManifestFilePath(resolvedOutDir, resolveOutDirFile(resolvedOutDir, manifestFileName))
-      return scanned
+      const scanned = scanOutputDirectory(resolvedOutDir, 'OSS', {
+        includeDotFiles: false, ignore: effectiveSkip, excludeFiles: new Set(manifests.map(({ fileName }) => fileName)),
+      })
+      const generated = new Set(manifests.flatMap(({ entry }) => entry?.generate ? [entry.path] : []))
+      for (const { fileName, run, entry } of manifests) {
+        await validateManifestFilePath(resolvedOutDir, resolveOutDirFile(resolvedOutDir, fileName))
+        if (!entry) continue
+        const path = resolveOutDirFile(resolvedOutDir, entry.path)
+        await validateManifestFilePath(resolvedOutDir, path, entry.field)
+        const url = resolveRemoteManifestUrl(fileName, normalizedUploadDir, configBase, normalizedAlias)
+        if (entry.generate) {
+          const { target, href } = resolveBrowserEntry(entry.path, run)
+          if (!scanned.includes(target) || generated.has(target)) {
+            throw new Error(`manifest.run must point to an existing output file: ${target}`)
+          }
+          await mkdir(dirname(path), { recursive: true })
+          await validateManifestFilePath(resolvedOutDir, path, entry.field)
+          await writeGeneratedHtml(path, url, href)
+        } else {
+          if (!scanned.includes(entry.path)) throw new Error(`manifest.html was not found in outDir: ${entry.path}`)
+          const original = await readFile(path, 'utf8')
+          const updated = injectManifestMeta(original, url)
+          if (updated === undefined) throw new Error(`manifest.html is missing a <head>: ${entry.path}`)
+          if (original !== updated) await writeFile(path, updated, 'utf8')
+        }
+        pageUrls.set(fileName, resolveRemoteManifestUrl(entry.path, normalizedUploadDir, configBase, normalizedAlias))
+      }
+      return [...new Set([...scanned, ...generated])]
     }, { group: '前置操作', detail: (list) => `${list.length} 个文件` })
   } catch (error) {
     const err = toError(error)
@@ -102,6 +129,8 @@ export const deployOss = async (option: DeployOssOption): Promise<DeployOssResul
   }
 
   let completedResults: UploadResult[] = []
+  const manifestUrls: string[] = []
+  const manifestRows: TerminalRow[] = []
   try {
     const candidates = await timed(debugEntries, '生成上传任务', () =>
       prepareLocalFiles(files, concurrency, (rel) => ({ filePath: resolveOutDirFile(resolvedOutDir, rel), name: normalizeObjectKey(normalizedUploadDir, rel) })),
@@ -120,20 +149,29 @@ export const deployOss = async (option: DeployOssOption): Promise<DeployOssResul
       throw new Error(`Failed to upload ${failedFiles} of ${results.length} files`)
     }
 
-    let manifestUrl: string | undefined
-    let finalResults = results
-    if (manifestFileName && !failedFiles) {
-      const deployed = await deployOssManifest({
-        results, fileName: manifestFileName, run: typeof manifest === 'object' ? manifest.run : undefined,
-        uploadDir: normalizedUploadDir, configBase, alias: normalizedAlias, debug, outDir: resolvedOutDir, concurrency,
-        upload: (task) => uploadOne(task, false),
-      })
-      finalResults = [...results, deployed.result]
+    const finalResults = [...results]
+    if (manifests.length && !failedFiles) {
+      const contents = await timed(debugEntries, '计算清单校验值', () =>
+        createManifestContents(results, concurrency, configBase, normalizedAlias), { group: '清单处理' })
       completedResults = finalResults
-      if (debug) debugEntries.push(...deployed.debugEntries)
-      if (!deployed.result.success) throw deployed.result.error || new Error(`Failed to upload manifest: ${manifestFileName}`)
-      manifestUrl = deployed.url
-    } else if (manifestFileName && failedFiles) {
+      for (const { fileName, run } of manifests) {
+        const deployed = await deployOssManifest({
+          payload: { ...contents, run }, fileName,
+          uploadDir: normalizedUploadDir, configBase, alias: normalizedAlias, outDir: resolvedOutDir,
+          upload: (task) => uploadOne(task, false),
+        })
+        finalResults.push(deployed.result)
+        if (debug) debugEntries.push(...deployed.debugEntries)
+        if (!deployed.result.success) throw deployed.result.error || new Error(`Failed to upload manifest: ${fileName}`)
+        const manifestUrl = configBase?.trim() || normalizedAlias?.trim()
+          ? deployed.url
+          : client.generateObjectUrl(deployed.result.name)
+        manifestUrls.push(manifestUrl)
+        manifestRows.push({ label: '清单', value: chalk.cyan(manifestUrl) })
+        const pageUrl = pageUrls.get(fileName)
+        if (pageUrl) manifestRows.push({ label: '网页', value: chalk.cyan(pageUrl) })
+      }
+    } else if (manifests.length && failedFiles) {
       console.warn(`${getLogSymbol('warning')} 有文件上传失败，已跳过清单文件`)
     }
 
@@ -145,20 +183,25 @@ export const deployOss = async (option: DeployOssOption): Promise<DeployOssResul
 
     const durationSeconds = finishDeployDisplay(finalResults, totals, startTime, {
       showUploadedFiles, debug, debugEntries,
-      extraRow: manifestUrl ? { label: '清单', value: chalk.cyan(manifestUrl), preserveValue: true, wrapValue: false } : undefined,
-      successText: manifestUrl ? `${results.length} 个产物 + 1 个清单` : undefined,
+      extraRows: manifestRows,
+      successText: manifestUrls.length ? `${results.length} 个产物 + ${manifestUrls.length} 个清单` : undefined,
     })
     if (!showUploadedFiles) console.log()
     return {
       success: totals.failedCount === 0, results: finalResults, outDir: resolvedOutDir,
-      durationSeconds, uploadedBytes: totals.uploadedBytes, retryCount: totals.retryCount, manifestUrl,
+      durationSeconds, uploadedBytes: totals.uploadedBytes, retryCount: totals.retryCount,
+      manifestUrl: manifestUrls[0], ...(manifestUrls.length ? { manifestUrls } : {}),
     }
   } catch (error) {
     logDeployError(error, debug, debugEntries, startTime)
+    for (const { label, value } of manifestRows) console.log(`    ${chalk.dim(label)}  ${value}`)
     if (failOnError) { console.log(); throw toError(error) }
     if (showUploadedFiles) printUploadedFiles(completedResults)
     const { uploadedBytes, retryCount } = uploadTotals(completedResults)
     console.log()
-    return { success: false, results: completedResults, outDir: resolvedOutDir, durationSeconds: (Date.now() - startTime) / 1000, uploadedBytes, retryCount }
+    return {
+      success: false, results: completedResults, outDir: resolvedOutDir, durationSeconds: (Date.now() - startTime) / 1000, uploadedBytes, retryCount,
+      ...(manifestUrls.length ? { manifestUrl: manifestUrls[0], manifestUrls } : {}),
+    }
   }
 }

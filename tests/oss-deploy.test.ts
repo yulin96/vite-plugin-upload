@@ -1,4 +1,5 @@
 import chalk from 'chalk'
+import { createHash } from 'node:crypto'
 import fc from 'fast-check'
 import type OSS from 'ali-oss'
 import { stripVTControlCharacters } from 'node:util'
@@ -17,6 +18,7 @@ vi.mock('ali-oss', () => ({
   default: class {
     put = ossMock.put
     multipartUpload = ossMock.multipartUpload
+    generateObjectUrl = (key: string) => `https://bucket.oss-cn-hangzhou.aliyuncs.com/${key}`
   },
 }))
 
@@ -62,6 +64,120 @@ test('skips OSS manifest when any upload fails', async () => {
     expect.any(String),
     expect.any(Object),
   )
+})
+
+test('uploads one resource set and prints each manifest mapped to an output HTML file', async () => {
+  const { outDir } = createUploadFixture({
+    'assets/app.js': 'app',
+    'index.html': '<html><head></head><body>Capture</body></html>',
+    'dp/index.html': '<html><head><meta content="https://old.example.com" name="vite-plugin-upload-manifest"></head></html>',
+    'other.html': '<html><head></head><body>Other</body></html>',
+    'oss-manifest.json': 'stale capture manifest',
+    'oss-manifest-screen.json': 'stale screen manifest',
+  })
+  const consoleLog = vi.spyOn(console, 'log').mockImplementation(() => {})
+  const uploaded = new Map<string, string>()
+  ossMock.put.mockImplementation(async (key: string, filePath: string) => {
+    uploaded.set(key, readFileSync(filePath, 'utf8'))
+    return { res: { status: 200 } }
+  })
+
+  const result = await deployOss({
+    ...deploymentOptions, outDir, alias: 'https://oss.example.com', fancy: false,
+    manifest: [
+      { fileName: 'oss-manifest.json', html: 'index.html', run: './index.html' },
+      { fileName: 'oss-manifest-screen.json', html: 'dp/index.html', run: './index.html#/screen' },
+    ],
+  })
+
+  const [captureUrl, screenUrl] = ['oss-manifest.json', 'oss-manifest-screen.json'].map((name) => `https://oss.example.com/assets/${name}`)
+  expect(result).toMatchObject({ success: true, manifestUrl: captureUrl, manifestUrls: [captureUrl, screenUrl] })
+  expect(ossMock.put.mock.calls.map(([key]) => key).slice(-2)).toEqual(['assets/oss-manifest.json', 'assets/oss-manifest-screen.json'])
+  expect(ossMock.put).toHaveBeenCalledTimes(6)
+  expect(uploaded.get('assets/index.html')).toContain(`name="vite-plugin-upload-manifest" content="${captureUrl}"`)
+  const screenHtml = uploaded.get('assets/dp/index.html')!
+  expect(screenHtml.match(/vite-plugin-upload-manifest/g)).toHaveLength(1)
+  expect(screenHtml).toContain(`name="vite-plugin-upload-manifest" content="${screenUrl}"`)
+  expect(uploaded.get('assets/other.html')).not.toContain('vite-plugin-upload-manifest')
+
+  const capture = JSON.parse(uploaded.get('assets/oss-manifest.json')!)
+  const screen = JSON.parse(uploaded.get('assets/oss-manifest-screen.json')!)
+  expect(capture.run).toBe('./index.html')
+  expect(screen).toEqual({ ...capture, run: './index.html#/screen' })
+  expect(capture.files.map(({ file }: { file: string }) => file).sort()).toEqual(['assets/app.js', 'dp/index.html', 'index.html', 'other.html'])
+  for (const { key, md5 } of capture.files) {
+    expect(md5).toBe(createHash('md5').update(uploaded.get(key)!).digest('hex'))
+  }
+  const log = stripVTControlCharacters(consoleLog.mock.calls.flat().join('\n'))
+  expect(log).toContain(`清单  ${captureUrl}`)
+  expect(log).toContain('网页  https://oss.example.com/assets/index.html')
+  expect(log).toContain(`清单  ${screenUrl}`)
+  expect(log).toContain('网页  https://oss.example.com/assets/dp/index.html')
+})
+
+test('generates and regenerates an HTML entry from run and logs both public addresses', async () => {
+  const { outDir } = createUploadFixture({ 'index.html': '<html><head></head></html>' })
+  const alias = 'https://oss.example.com'
+  const url = `${alias}/assets/screen.json`
+  const browserUrl = `${alias}/assets/dp/index.html`
+  const consoleLog = vi.mocked(console.log)
+  const options = { ...deploymentOptions, outDir, alias }
+  const capturedHtml: string[] = []
+  ossMock.put.mockImplementation(async (key: string, filePath: string) => {
+    if (key === 'assets/dp/index.html') capturedHtml.push(readFileSync(filePath, 'utf8'))
+    return { res: { status: 200 } }
+  })
+
+  for (const run of ['./index.html?layout=wide&mode=wall#/screen', './index.html#/next']) {
+    const result = await deployOss({
+      ...options, manifest: { fileName: 'screen.json', generateHtml: 'dp/index.html', run },
+    })
+    expect(result.success).toBe(true)
+    const html = capturedHtml.at(-1)!
+    expect(html.match(/name="vite-plugin-upload-manifest"/g)).toHaveLength(1)
+    expect(html).toContain(`content="${url}"`)
+    const redirect = run.replace('./index.html', '../index.html').replaceAll('&', '&amp;')
+    expect(html).toContain(`http-equiv="refresh" content="0; url=${redirect}"`)
+    expect(html).toContain(`href="${redirect}"`)
+    const manifest = JSON.parse(readFileSync(join(outDir, 'screen.json'), 'utf8'))
+    expect(manifest.run).toBe(run)
+    expect(manifest.files).toContainEqual(expect.objectContaining({
+      file: 'dp/index.html', url: browserUrl, md5: createHash('md5').update(html).digest('hex'),
+    }))
+  }
+
+  const log = stripVTControlCharacters(consoleLog.mock.calls.flat().join('\n'))
+  expect(log).toContain(`清单  ${url}\n    网页  ${browserUrl}`)
+})
+
+test('leaves an existing app page untouched if generateHtml points to it', async () => {
+  const html = '<html><head></head><body>Original</body></html>'
+  const { outDir } = createUploadFixture({ 'index.html': html, 'dp/index.html': html })
+  await expect(deployOss({
+    ...deploymentOptions, outDir, alias: 'https://oss.example.com', manifest: { generateHtml: 'dp/index.html' },
+  })).rejects.toThrow('manifest.generateHtml cannot overwrite an existing HTML file')
+  expect(readFileSync(join(outDir, 'dp/index.html'), 'utf8')).toBe(html)
+  expect(ossMock.put).not.toHaveBeenCalled()
+})
+
+test('prints the complete OSS object URL for each manifest without a configured public base', async () => {
+  const { outDir } = createUploadFixture({ 'index.html': '<html><head></head></html>' })
+  const result = await deployOss({
+    ...deploymentOptions, outDir, manifest: [{}, { fileName: 'screen.json' }],
+  })
+  const urls = ['oss-manifest.json', 'screen.json'].map((file) => `https://bucket.oss-cn-hangzhou.aliyuncs.com/assets/${file}`)
+  expect(result.manifestUrls).toEqual(urls)
+  const log = stripVTControlCharacters(vi.mocked(console.log).mock.calls.flat().join('\n'))
+  for (const url of urls) expect(log).toContain(`清单  ${url}`)
+})
+
+test('rejects two manifest URLs for one HTML entry before uploading', async () => {
+  const { outDir } = createUploadFixture({ 'index.html': '<html><head></head></html>' })
+  await expect(deployOss({
+    ...deploymentOptions, outDir,
+    manifest: [{ html: 'index.html' }, { fileName: 'screen.json', html: 'index.html' }],
+  })).rejects.toThrow('Multiple manifests target the same HTML file: index.html')
+  expect(ossMock.put).not.toHaveBeenCalled()
 })
 
 test('keeps OSS outDir root when autoDelete removes uploaded files', async () => {

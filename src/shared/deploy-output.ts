@@ -50,7 +50,7 @@ export const renderDeploymentResult = (
   results: UploadResult[],
   { uploadedBytes, retryCount, failedCount }: ReturnType<typeof uploadTotals>,
   durationSeconds: number,
-  extraRow?: TerminalRow,
+  extraRows: TerminalRow[] = [],
   successText = `${results.length}/${results.length}`,
 ) => {
   const speed = durationSeconds > 0 ? uploadedBytes / durationSeconds : 0
@@ -63,7 +63,7 @@ export const renderDeploymentResult = (
   ])
   const icon = failedCount ? chalk.yellow('⚠') : chalk.green('✓')
   const lines = [`  ${icon} ${chalk.dim('完成')}  ${stats}`]
-  if (extraRow) lines.push(`    ${chalk.dim(extraRow.label)}  ${extraRow.value}`)
+  for (const row of extraRows) lines.push(`    ${chalk.dim(row.label)}  ${row.value}`)
   if (failedCount) {
     const failures = results.filter((r) => !r.success).slice(0, 2)
     failures.forEach((r) => lines.push(`    ${chalk.red('失败')}  ${chalk.red(r.name)} ${chalk.dim(`· ${r.error?.message || 'unknown error'}`)}`))
@@ -100,10 +100,10 @@ export const finishDeployDisplay = (
   results: UploadResult[],
   totals: ReturnType<typeof uploadTotals>,
   startTime: number,
-  opts: { showUploadedFiles: boolean; debug: boolean; debugEntries: DebugTimingEntry[]; extraRow?: TerminalRow; successText?: string },
+  opts: { showUploadedFiles: boolean; debug: boolean; debugEntries: DebugTimingEntry[]; extraRows?: TerminalRow[]; successText?: string },
 ) => {
   const durationSeconds = (Date.now() - startTime) / 1000
-  console.log(renderDeploymentResult(results, totals, durationSeconds, opts.extraRow, opts.successText))
+  console.log(renderDeploymentResult(results, totals, durationSeconds, opts.extraRows, opts.successText))
   if (opts.showUploadedFiles) printUploadedFiles(results)
   if (opts.debug) {
     opts.debugEntries.push({ label: '总耗时', durationMs: Date.now() - startTime })

@@ -20,16 +20,16 @@ export const resolveOutDirFile = (outDir: string, relativeFilePath: string): str
 
 export const walkDirectory = (
   rootDir: string,
-  options: { includeDotFiles?: boolean; ignore?: string[]; excludeFile?: string | null; keepBrokenSymlinks?: boolean } = {},
+  options: { includeDotFiles?: boolean; ignore?: string[]; excludeFiles?: ReadonlySet<string>; keepBrokenSymlinks?: boolean } = {},
 ): string[] => {
-  const { includeDotFiles = true, ignore = [], excludeFile = null, keepBrokenSymlinks = false } = options
+  const { includeDotFiles = true, ignore = [], excludeFiles, keepBrokenSymlinks = false } = options
   const patterns = ignore.map((p) => normalizeSlash(p.trim()).replace(/^\.\//, '').replace(/\/+$/, '')).filter(Boolean)
   const isIgnored = (rel: string, isDir: boolean) =>
     patterns.some((p) => posix.matchesGlob(rel, p) || (isDir && posix.matchesGlob(`${rel}/`, p)))
   const visited = new Set<string>()
   try { visited.add(fs.realpathSync(rootDir)) } catch {}
   const files: string[] = []
-  const addFile = (rel: string) => { if (rel !== excludeFile && !isIgnored(rel, false)) files.push(rel) }
+  const addFile = (rel: string) => { if (!excludeFiles?.has(rel) && !isIgnored(rel, false)) files.push(rel) }
 
   const walk = (dirPath: string, relDir: string) => {
     for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
