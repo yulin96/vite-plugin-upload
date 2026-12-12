@@ -4,6 +4,8 @@ Upload Vite build artifacts to FTP or Aliyun OSS.
 
 ## Installation
 
+Use Node.js 22.22.2+ on the 22.x line, 24.15.0+ on the 24.x line, or 26+.
+
 ```bash
 pnpm add vite-plugin-upload -D
 ```
@@ -269,7 +271,7 @@ pnpm typecheck
 pnpm test:run
 ```
 
-Use Node.js 22.18+ on the 22.x line, 24.11+ on the 24.x line, or 26+ for the full test and build toolchain. Tests use Vitest 5. Unit tests live alongside source files
+Tests use Vitest 5. Unit tests live alongside source files
 in `src/**/*.test.ts`; integration tests live in `tests/**/*.test.ts` and exercise
 local filesystem workflows with mocked OSS/FTP clients (no remote uploads).
 
