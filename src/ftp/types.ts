@@ -32,8 +32,8 @@ export type vitePluginDeployFtpOption =
 
 export type DeployFtpOption = vitePluginDeployFtpOption & DeployRuntimeOption
 
-export interface DeployTargetResult { name: string; totalFiles: number; failedCount: number; error?: Error }
-export interface DeployFtpResult { success: boolean; targets: DeployTargetResult[]; outDir: string; totalFiles: number; failedCount: number }
+export interface DeployTargetResult { name: string; totalFiles: number; skippedCount?: number; uploadedBytes?: number; failedCount: number; error?: Error }
+export interface DeployFtpResult { success: boolean; targets: DeployTargetResult[]; outDir: string; totalFiles: number; skippedCount?: number; uploadedBytes?: number; failedCount: number }
 export interface TempDir { path: string; cleanup: () => void }
 export interface FtpConnectConfig { host: string; port: number; user: string; password: string; secure?: AccessOptions['secure']; secureOptions?: AccessOptions['secureOptions'] }
 export type ValidFtpConfig = Required<Pick<FtpConfig, 'host' | 'user' | 'password'>> & FtpConfig

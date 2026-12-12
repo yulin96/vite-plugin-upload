@@ -6,6 +6,7 @@ import { timed, type DebugTimingEntry } from '../shared/deploy-output'
 import { createIgnoreMatcher, getFileMd5, resolveOutDirFile, scanOutputDirectory } from '../shared/fs'
 import { injectManifestMeta } from '../shared/manifest-meta'
 import { prepareGeneratedHtml, resolveBrowserEntry } from './html'
+import { manifestCache } from './incremental'
 import type { DeployOssOption, ManifestPayload, UploadResult, UploadTask } from './types'
 import { encodeUrlPath, normalizeObjectKey, resolveManifests, resolveUploadedFileUrl } from './utils/path'
 
@@ -87,14 +88,14 @@ export async function prepareManifestResources(
 }
 
 export async function createManifestContents(
-  resources: Array<Pick<UploadResult, 'file' | 'relativeFilePath' | 'name'> & { size?: number }>,
+  resources: Array<Pick<UploadResult, 'file' | 'relativeFilePath' | 'name'> & { size?: number; md5?: string }>,
   concurrency: number, configBase?: string, alias?: string,
 ): Promise<Pick<ManifestPayload, 'version' | 'files'>> {
   const files = await mapWithConcurrency(resources, Math.max(concurrency, 16), async (r) => ({
     file: r.relativeFilePath,
     key: r.name,
     url: resolveUploadedFileUrl(r.relativeFilePath, r.name, configBase, alias),
-    md5: await getFileMd5(r.file, r.size),
+    md5: r.md5 ?? await getFileMd5(r.file, r.size),
   }))
   return { version: Date.now(), files }
 }
@@ -135,7 +136,7 @@ export const deployOssManifest = async (option: {
 
   const size = (await stat(filePath)).size
   const result = await timed(debugEntries, '上传清单文件', () =>
-    option.upload({ filePath, relativeFilePath: option.fileName, name: objectKey, size, cacheControl: 'no-cache, no-store, must-revalidate' }),
+    option.upload({ filePath, relativeFilePath: option.fileName, name: objectKey, size, cacheControl: manifestCache }),
   { group: '清单处理', detail: option.fileName })
   if (!result.success) debugEntries.pop()
 

@@ -12,12 +12,14 @@ import { deployOss } from '../src/oss/deploy'
 import { createUploadFixture, deferred, uploadPathFor } from './helpers/upload'
 
 const ossMock = vi.hoisted(() => ({
+  head: vi.fn(),
   put: vi.fn(),
   multipartUpload: vi.fn(),
 }))
 
 vi.mock('ali-oss', () => ({
   default: class {
+    head = ossMock.head
     put = ossMock.put
     multipartUpload = ossMock.multipartUpload
     generateObjectUrl = (key: string) => `https://bucket.oss-cn-hangzhou.aliyuncs.com/${key}`
@@ -30,6 +32,7 @@ const deploymentOptions = {
 }
 
 beforeEach(() => {
+  ossMock.head.mockReset().mockRejectedValue({ status: 404 })
   ossMock.put.mockReset().mockResolvedValue({ res: { status: 200 } })
   ossMock.multipartUpload.mockReset().mockResolvedValue({ res: { status: 200 } })
   vi.spyOn(console, 'log').mockImplementation(() => {})
@@ -833,5 +836,132 @@ test('validates all mapped pages before modifying the first one', async () => {
   })).rejects.toThrow(/missing a <head>/)
   expect(readFileSync(join(outDir, 'index.html'), 'utf8')).toBe(original)
   expect(existsSync(join(outDir, 'nested'))).toBe(false)
+  expect(ossMock.put).not.toHaveBeenCalled()
+})
+
+function simulateOssObjects() {
+  const objects = new Map<string, Record<string, string>>()
+  ossMock.head.mockImplementation(async (key: string) => {
+    if (!objects.has(key)) throw { status: 404 }
+    return { res: { headers: objects.get(key) } }
+  })
+  const upload = async (key: string, file: string, { headers }: { headers: Record<string, string> }) => {
+    objects.set(key, { ...headers, 'cache-control': headers['Cache-Control'], 'content-length': String(readFileSync(file).length) })
+    return { res: { status: 200 } }
+  }
+  ossMock.put.mockImplementation(upload)
+  ossMock.multipartUpload.mockImplementation(upload)
+  return objects
+}
+
+test('default OSS deployment skips unchanged parts, checks content and cache headers, and supports forced uploads', async () => {
+  const { outDir } = createUploadFixture({ 'a.js': 'one', 'big.bin': 'longer' })
+  const options = { ...deploymentOptions, outDir, multipartThreshold: 5 }
+  const remote = simulateOssObjects()
+  await deployOss(options)
+  ossMock.put.mockClear()
+  ossMock.multipartUpload.mockClear()
+  const repeat = await deployOss({ ...options, autoDelete: true })
+  expect(repeat.uploadedBytes).toBe(0)
+  expect(repeat.results.every((file) => file.success && file.skipped)).toBe(true)
+  expect(ossMock.put).not.toHaveBeenCalled()
+  expect(ossMock.multipartUpload).not.toHaveBeenCalled()
+  writeFileSync(join(outDir, 'a.js'), 'two')
+  expect((await deployOss(options)).uploadedBytes).toBe(3)
+  expect(ossMock.put.mock.calls.map(([key]) => key)).toEqual(['assets/a.js'])
+  remote.delete('assets/big.bin')
+  expect((await deployOss(options)).uploadedBytes).toBe(6)
+  expect((await deployOss({ ...options, noCache: true })).uploadedBytes).toBe(9)
+  ossMock.head.mockClear()
+  expect((await deployOss({ ...options, incremental: false })).uploadedBytes).toBe(9)
+  expect(ossMock.head).not.toHaveBeenCalled()
+})
+
+test('keeps complete local and remote multi-entry manifests stable until content or configuration changes', async () => {
+  const { outDir } = createUploadFixture({ 'a.js': 'one', 'b.js': 'two' })
+  const manifest = [{ fileName: 'a.json', run: './a.js' }, { fileName: 'b.json', run: './b.js' }]
+  const options = { ...deploymentOptions, outDir, manifest }
+  const remote = simulateOssObjects()
+  const read = (file: string) => JSON.parse(readFileSync(join(outDir, file), 'utf8'))
+  await deployOss(options)
+  const initial = read('a.json')
+  writeFileSync(join(outDir, 'a.json'), 'stale')
+  ossMock.put.mockClear()
+  const repeat = await deployOss(options)
+  expect(repeat.manifestUrls).toHaveLength(2)
+  expect(repeat.uploadedBytes).toBe(0)
+  expect(ossMock.put).not.toHaveBeenCalled()
+  expect(read('a.json')).toEqual(initial)
+  writeFileSync(join(outDir, 'a.js'), 'new')
+  await deployOss(options)
+  expect(ossMock.put.mock.calls.map(([key]) => key)).toEqual(['assets/a.js', 'assets/a.json', 'assets/b.json'])
+  expect(read('a.json').files).toHaveLength(2)
+  expect(read('b.json').version).toEqual(read('a.json').version)
+  for (const change of [() => { manifest[1].run = './other' }, () => { remote.delete('assets/b.json') }]) {
+    change()
+    ossMock.put.mockClear()
+    await deployOss(options)
+    expect(ossMock.put.mock.calls.map(([key]) => key)).toEqual(['assets/a.json', 'assets/b.json'])
+    expect(read('b.json').version).toEqual(read('a.json').version)
+  }
+})
+
+test('OSS without metadata access falls back to uploading and preserves overwrite protection', async () => {
+  const { outDir } = createUploadFixture({ 'a.js': 'one' })
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+  ossMock.head.mockRejectedValue({ status: 403 })
+  const result = await deployOss({ ...deploymentOptions, outDir, overwrite: false })
+  expect(result.uploadedBytes).toBe(3)
+  expect(ossMock.put.mock.calls[0][2].headers['x-oss-forbid-overwrite']).toBe('true')
+  expect(warn).toHaveBeenCalledOnce()
+})
+
+test('a failed HEAD only reuploads that object and does not disable later checks', async () => {
+  const { outDir } = createUploadFixture(Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`${i}.js`, 'a'])))
+  const options = { ...deploymentOptions, outDir, concurrency: 1 }
+  simulateOssObjects()
+  await deployOss(options)
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+  ossMock.put.mockClear()
+  ossMock.head.mockClear()
+  ossMock.head.mockRejectedValueOnce({ status: 403 }).mockRejectedValueOnce(new Error('connection reset'))
+  const result = await deployOss(options)
+  expect(ossMock.head).toHaveBeenCalledTimes(40)
+  expect(result.uploadedBytes).toBe(2)
+  expect(ossMock.put.mock.calls.map(([key]) => key).sort()).toEqual(ossMock.head.mock.calls.slice(0, 2).map(([key]) => key).sort())
+  expect(warn).toHaveBeenCalledOnce()
+})
+
+test('OSS runs up to 16 metadata queries independently of the transfer limit', async () => {
+  const { outDir } = createUploadFixture(Object.fromEntries(Array.from({ length: 35 }, (_, i) => [`${i}.js`, 'a'])))
+  let reads = 0, writes = 0, peakReads = 0, peakWrites = 0
+  ossMock.head.mockImplementation(async () => {
+    peakReads = Math.max(peakReads, ++reads)
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    reads--
+    throw { status: 404 }
+  })
+  ossMock.put.mockImplementation(async () => {
+    peakWrites = Math.max(peakWrites, ++writes)
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    writes--
+    return { res: { status: 200 } }
+  })
+  await deployOss({ ...deploymentOptions, outDir, concurrency: 2 })
+  expect(peakReads).toBe(16)
+  expect(peakWrites).toBe(2)
+})
+
+test('transient metadata failures retry within retryTimes and skip confirmed unchanged objects', async () => {
+  const { outDir } = createUploadFixture({ 'a.js': 'one', 'b.js': 'two' })
+  const options = { ...deploymentOptions, outDir, retryTimes: 2 }
+  simulateOssObjects()
+  await deployOss(options)
+  ossMock.put.mockClear()
+  ossMock.head.mockClear()
+  ossMock.head.mockRejectedValueOnce({ status: 503 }).mockRejectedValueOnce({ name: 'ResponseTimeoutError' })
+  const result = await deployOss(options)
+  expect(result.uploadedBytes).toBe(0)
+  expect(ossMock.head).toHaveBeenCalledTimes(4)
   expect(ossMock.put).not.toHaveBeenCalled()
 })

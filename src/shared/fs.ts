@@ -85,9 +85,9 @@ export const getFileMd5 = async (filePath: string, size?: number): Promise<strin
 
 export const cleanupUploadedFiles = async (
   outDir: string,
-  results: Array<{ success: boolean; relativeFilePath: string }>,
+  results: Array<{ success: boolean; relativeFilePath: string; skipped?: boolean }>,
 ): Promise<void> => {
-  const uploaded = new Map(results.map((r) => [r.relativeFilePath, r.success]))
+  const uploaded = new Map(results.map((r) => [r.relativeFilePath, r.success && !r.skipped]))
 
   // Only descend through real directories, even when uploads followed a symlink.
   const visit = async (dir: string, prefix: string): Promise<boolean> => {

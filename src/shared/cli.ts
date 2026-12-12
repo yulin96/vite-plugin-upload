@@ -73,11 +73,16 @@ export const runDeployCli = <T extends object>(cfg: {
   bin: string; name: string; example: string; specs: Record<string, CliSpec>
   deploy: (option: T) => Promise<unknown>; loadConfig?: typeof loadDeployConfig
 }) => {
-  const rules = Object.fromEntries(Object.entries(cfg.specs).map(([f, s]) => [f, s.rule]))
+  const specs: Record<string, CliSpec> = {
+    ...cfg.specs,
+    '--incremental': { rule: { key: 'incremental', value: true }, desc: 'Skip unchanged files (default)' },
+    '--no-incremental': { rule: { key: 'incremental', value: false }, desc: 'Force a full upload' },
+  }
+  const rules = Object.fromEntries(Object.entries(specs).map(([f, s]) => [f, s.rule]))
   const helpText = [
     'Usage:', `  ${cfg.bin} --config ${cfg.bin}.config.mjs`, `  ${cfg.bin} ${cfg.example}`, '', 'Options:',
     `  ${'--config <path>'.padEnd(25)}Config file path`,
-    ...Object.entries(cfg.specs).map(([f, { arg, desc }]) => `  ${(arg ? `${f} ${arg}` : f).padEnd(25)}${desc}`),
+    ...Object.entries(specs).map(([f, { arg, desc }]) => `  ${(arg ? `${f} ${arg}` : f).padEnd(25)}${desc}`),
     `  ${'-h, --help'.padEnd(25)}Show help`,
   ].join('\n')
   const defaults = ['js', 'mjs', 'cjs', 'json'].map((ext) => `${cfg.bin}.config.${ext}`)

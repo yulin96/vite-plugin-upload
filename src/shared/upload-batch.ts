@@ -6,7 +6,7 @@ import { formatBytes, getLogSymbol, renderInlineStats } from './terminal'
 import type { TerminalReporter } from './terminal-reporter'
 import { createUploadQueue, isHtmlFile } from './upload-queue'
 
-export interface UploadCandidate { filePath: string; relativeFilePath: string; name: string; size: number; error?: Error }
+export interface UploadCandidate { filePath: string; relativeFilePath: string; name: string; size: number; md5?: string; skipped?: boolean; error?: Error }
 export type UploadWorker<T> = (upload: (task: T) => Promise<UploadResult>) => Promise<void>
 
 const toResult = (t: UploadCandidate, success: boolean, retries: number, error?: Error): UploadResult =>
@@ -31,9 +31,15 @@ export async function uploadBatch<T extends UploadCandidate>(
   runWorkers: (worker: UploadWorker<T>, count: number) => Promise<unknown>,
 ) {
   const results: UploadResult[] = [], tasks: T[] = []
-  for (const c of candidates) c.error ? results.push(toResult(c, false, 0, c.error)) : tasks.push(c)
+  const unchanged: UploadResult[] = []
+  for (const c of candidates) {
+    if (c.error) results.push(toResult(c, false, 0, c.error))
+    else if (c.skipped) unchanged.push({ ...toResult(c, true, 0), skipped: true })
+    else tasks.push(c)
+  }
 
-  const totalFiles = candidates.length
+  const totalFiles = candidates.length - unchanged.length
+  if (!totalFiles) return { results: unchanged, workers: 0, taskCount: 0, durationMs: 0 }
   const totalBytes = tasks.reduce((sum, t) => sum + t.size, 0)
   const queue = createUploadQueue(tasks, (t) => isHtmlFile(t.relativeFilePath), results.length > 0)
   const workers = Math.min(concurrency, queue.maxWorkers)
@@ -77,7 +83,7 @@ export async function uploadBatch<T extends UploadCandidate>(
         ? `${getLogSymbol('warning')} 文件上传结束，成功 ${results.length - failed}/${totalFiles}，失败 ${failed}`
         : `${getLogSymbol('success')} ${successMessage} (${totalFiles}/${totalFiles})`)
     }
-    return { results, workers, taskCount: tasks.length, durationMs: Date.now() - startAt }
+    return { results: results.concat(unchanged), workers, taskCount: tasks.length, durationMs: Date.now() - startAt }
   } finally {
     if (timer) clearInterval(timer)
     reporter.clear()

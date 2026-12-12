@@ -1,29 +1,32 @@
 import oss from 'ali-oss'
 import chalk from 'chalk'
 import { resolve } from 'node:path'
+import { mapWithConcurrency } from '../shared/concurrency'
 import {
   finishDeployDisplay, logDeployError, prepareLocalFiles, printUploadedFiles, renderDeploymentStart, timed, uploadTotals, type DebugTimingEntry, type TerminalRow,
 } from '../shared/deploy-output'
+import { deploymentHashes, type HashContext } from '../shared/deploy-plugin'
 import { cleanupUploadedFiles, resolveOutDirFile } from '../shared/fs'
-import { toError } from '../shared/path'
+import { compareCodeUnit, toError } from '../shared/path'
 import { getLogSymbol } from '../shared/terminal'
 import { TerminalReporter } from '../shared/terminal-reporter'
 import { runUploadWithRetry, uploadBatch } from '../shared/upload-batch'
-import { isHtmlFile } from '../shared/upload-queue'
+import { createObjectReader, manifestDigest, metadataConcurrency, resourceCache, unchangedVersion } from './incremental'
 import { createManifestContents, deployOssManifest, prepareManifestResources } from './manifest'
 import type { DeployOssOption, DeployOssResult, UploadResult, UploadTask } from './types'
 import { normalizeObjectKey, normalizeOssUrlBase, normalizePathSegments, normalizeSlash, resolveManifests, resolveRemoteManifestUrl } from './utils/path'
 
 export const deployOss = async (option: DeployOssOption): Promise<DeployOssResult> => {
-  const raw = option || ({} as DeployOssOption)
+  const raw = (option || {}) as DeployOssOption & HashContext
   const {
     accessKeyId, accessKeySecret, region, bucket, configBase, uploadDir, alias, skip,
-    overwrite = true, secure = true, autoDelete = false, open = true, debug = false, fancy = true,
+    incremental = true, overwrite = true, secure = true, autoDelete = false, open = true, debug = false, fancy = true,
     showUploadedFiles = false, noCache = false, failOnError = true, concurrency = 5, retryTimes = 3,
     multipartThreshold = 10 * 1024 * 1024, partSize = 1024 * 1024,
-    multipartConcurrency = Math.max(1, Math.min(concurrency, 4)), manifest = false, outDir = 'dist', ...props
+    multipartConcurrency = Math.max(1, Math.min(concurrency, 4)), manifest = false, outDir = 'dist', [deploymentHashes]: hashes, ...props
   } = raw
 
+  hashes?.clear()
   const resolvedOutDir = normalizeSlash(resolve(outDir))
   if (!open) return { success: true, results: [], outDir: resolvedOutDir, durationSeconds: 0, uploadedBytes: 0, retryCount: 0 }
 
@@ -66,13 +69,16 @@ export const deployOss = async (option: DeployOssOption): Promise<DeployOssResul
   console.log()
   console.log(renderDeploymentStart('OSS', `${bucket} · ${region}`, normalizedUploadDir || '/', files.length, resolvedOutDir))
 
-  const uploadOne = (task: UploadTask, silentLogs: boolean): Promise<UploadResult> => {
+  const readObject = createObjectReader(client, retryTimes)
+  const uploadOne = (task: UploadTask & { md5?: string; version?: number }, silentLogs: boolean): Promise<UploadResult> => {
     const useMultipart = task.size >= multipartThreshold
     let checkpoint: oss.Checkpoint | undefined
     const headers = {
       'x-oss-storage-class': 'Standard',
       'x-oss-object-acl': 'default',
-      'Cache-Control': task.cacheControl || (noCache || isHtmlFile(task.relativeFilePath) ? 'no-cache' : 'public, max-age=86400, immutable'),
+      'Cache-Control': task.cacheControl || resourceCache(task.relativeFilePath, noCache),
+      ...(incremental && task.md5 ? { 'x-oss-meta-vite-md5': task.md5 } : {}),
+      ...(task.version ? { 'x-oss-meta-vite-version': String(task.version) } : {}),
       'x-oss-forbid-overwrite': overwrite ? 'false' : 'true',
     }
     return runUploadWithRetry(task, retryTimes, 1000, async () => {
@@ -98,10 +104,17 @@ export const deployOss = async (option: DeployOssOption): Promise<DeployOssResul
   const manifestRows: TerminalRow[] = []
   try {
     const candidates = await timed(debugEntries, '生成上传任务', () =>
-      prepareLocalFiles(files, concurrency, (rel) => ({ filePath: resolveOutDirFile(resolvedOutDir, rel), name: normalizeObjectKey(normalizedUploadDir, rel) })),
+      prepareLocalFiles(files, concurrency, (rel) => ({ filePath: resolveOutDirFile(resolvedOutDir, rel), name: normalizeObjectKey(normalizedUploadDir, rel) }), incremental || Boolean(hashes), hashes),
     { group: '前置操作', detail: `${files.length} 个文件` })
 
-    const batch = await uploadBatch(candidates, concurrency, reporter, '所有文件上传完成', (worker, count) =>
+    const planned = incremental ? await timed(debugEntries, '增量对比', () =>
+      mapWithConcurrency(candidates, metadataConcurrency, async (file) => {
+        if (!file.md5) return file
+        const remote = await readObject(file.name)
+        const skipped = remote?.md5 === file.md5 && remote.size === file.size && remote.cache === resourceCache(file.relativeFilePath, noCache)
+        return { ...file, skipped }
+      })) : candidates
+    const batch = await uploadBatch(planned, concurrency, reporter, '所有文件上传完成', (worker, count) =>
       Promise.all(Array.from({ length: count }, () => worker((task) => uploadOne(task, reporter.interactive)))),
     )
     if (debug) debugEntries.push({ label: '上传文件', durationMs: batch.durationMs, detail: `${batch.taskCount} 个成功候选 · 并发 ${batch.workers}` })
@@ -120,12 +133,20 @@ export const deployOss = async (option: DeployOssOption): Promise<DeployOssResul
     const resourceCount = results.length
     if (manifests.length && !failedFiles) {
       const contents = await timed(debugEntries, '计算清单校验值', () =>
-        createManifestContents(results, concurrency, configBase, normalizedAlias), { group: '清单处理' })
+        createManifestContents(candidates.map((f) => ({ ...f, file: f.filePath })), concurrency, configBase, normalizedAlias), { group: '清单处理' })
+      if (incremental) contents.files.sort((a, b) => compareCodeUnit(a.file, b.file))
+      const version = incremental ? await unchangedVersion(readObject,
+        manifests.map(({ fileName, run }) => ({ key: normalizeObjectKey(normalizedUploadDir, fileName), run })),
+        contents.files) : undefined
+      if (version) contents.version = version
       for (const { fileName, run } of manifests) {
+        const payload = { ...contents, run }
         const deployed = await deployOssManifest({
-          payload: { ...contents, run }, fileName,
+          payload, fileName,
           uploadDir: normalizedUploadDir, configBase, alias: normalizedAlias, outDir: resolvedOutDir,
-          upload: (task) => uploadOne(task, false),
+          upload: async (task) => version
+            ? { file: task.filePath, relativeFilePath: task.relativeFilePath, name: task.name, size: task.size, success: true, skipped: true, retries: 0 }
+            : uploadOne(incremental ? { ...task, md5: manifestDigest(payload).md5, version: payload.version } : task, false),
         })
         results.push(deployed.result)
         if (debug) debugEntries.push(...deployed.debugEntries)

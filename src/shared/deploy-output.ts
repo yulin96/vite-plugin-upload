@@ -4,13 +4,15 @@ import stringWidth from 'string-width'
 import { stat } from 'node:fs/promises'
 import { isAbsolute, relative } from 'node:path'
 import { mapWithConcurrency } from './concurrency'
+import type { FileHashes } from './deploy-plugin'
+import { getFileMd5 } from './fs'
 import { normalizeSlash, toError } from './path'
 import { formatBytes, formatDuration, getLogSymbol, renderInlineStats } from './terminal'
 
 export interface TerminalRow { label: string; value: string }
 export interface DebugTimingEntry { label: string; durationMs: number; detail?: string; group?: string }
-export interface CommonDeployOption { open?: boolean; debug?: boolean; fancy?: boolean; showUploadedFiles?: boolean; failOnError?: boolean; concurrency?: number }
-export interface UploadResult { success: boolean; file: string; relativeFilePath: string; name: string; size: number; retries: number; error?: Error }
+export interface CommonDeployOption { open?: boolean; incremental?: boolean; debug?: boolean; fancy?: boolean; showUploadedFiles?: boolean; failOnError?: boolean; concurrency?: number }
+export interface UploadResult { success: boolean; skipped?: boolean; file: string; relativeFilePath: string; name: string; size: number; retries: number; error?: Error }
 
 export const timed = async <T>(
   entries: DebugTimingEntry[], label: string, fn: () => Promise<T>,
@@ -22,13 +24,26 @@ export const timed = async <T>(
   return value
 }
 
-export const prepareLocalFiles = <T extends Record<string, unknown>>(
-  files: string[], concurrency: number, build: (rel: string) => { filePath: string } & T,
+export const prepareLocalFiles = <T extends { filePath: string }>(
+  files: string[], concurrency: number, build: (rel: string) => T, hash = false, hashes?: FileHashes,
 ) =>
-  mapWithConcurrency(files, Math.max(concurrency, 32), async (relativeFilePath) => {
+  mapWithConcurrency(files, hash ? Math.min(concurrency, 8) : Math.max(concurrency, 32), async (relativeFilePath) => {
     const base = build(relativeFilePath)
-    try { return { ...base, relativeFilePath, size: (await stat(base.filePath)).size } }
-    catch (err) { return { ...base, relativeFilePath, size: 0, error: toError(err) } }
+    try {
+      const info = await stat(base.filePath, { bigint: true })
+      const size = Number(info.size)
+      let md5: string | undefined
+      if (hash) {
+        const identity = hashes && `${info.dev}:${info.ino}:${size}:${info.mtimeNs}:${info.ctimeNs}`
+        const cached = hashes?.get(base.filePath)
+        if (cached && cached.identity === identity) md5 = cached.md5
+        else {
+          md5 = await getFileMd5(base.filePath, size)
+          if (identity) hashes?.set(base.filePath, { identity, md5 })
+        }
+      }
+      return { ...base, relativeFilePath, size, md5 }
+    } catch (err) { return { ...base, relativeFilePath, size: 0, md5: undefined, error: toError(err) } }
   })
 
 const formatDisplayOutDir = (outDir: string): string => {
@@ -42,6 +57,7 @@ export const renderDeploymentStart = (tag: string, location: string, destination
 export const uploadTotals = (results: UploadResult[]) => {
   let uploadedBytes = 0, retryCount = 0, failedCount = 0
   for (const r of results) {
+    if (r.skipped) continue
     if (r.success) uploadedBytes += r.size
     else failedCount++
     retryCount += r.retries
@@ -57,8 +73,11 @@ export const renderDeploymentResult = (
   successText = `${results.length}/${results.length}`,
 ) => {
   const speed = durationSeconds > 0 ? uploadedBytes / durationSeconds : 0
+  const skipped = results.filter((r) => r.skipped)
+  const uploaded = results.length - skipped.length - failedCount
   const stats = renderInlineStats([
-    failedCount ? chalk.yellow(`成功 ${results.length - failedCount} · 失败 ${failedCount}`) : chalk.green(successText),
+    skipped.length > 0 && chalk.dim(`跳过 ${skipped.length} · 节省 ${formatBytes(skipped.reduce((sum, r) => sum + r.size, 0))}`),
+    failedCount ? chalk.yellow(`成功 ${uploaded} · 失败 ${failedCount}`) : chalk.green(skipped.length ? `上传 ${uploaded}` : successText),
     formatBytes(uploadedBytes),
     formatDuration(durationSeconds),
     speed > 0 && chalk.dim(`${formatBytes(speed)}/s`),
@@ -97,7 +116,7 @@ export const renderDebugPanel = (entries: DebugTimingEntry[]): string => {
 }
 
 export const printUploadedFiles = (results: UploadResult[]) => {
-  const uploaded = results.filter((r) => r.success)
+  const uploaded = results.filter((r) => r.success && !r.skipped)
   if (!uploaded.length) return
   console.log(`${chalk.green('●')} ${chalk.green.bold('上传成功文件')}`)
   for (const r of uploaded) {

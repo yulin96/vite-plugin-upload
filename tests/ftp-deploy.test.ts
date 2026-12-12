@@ -7,7 +7,7 @@ import { deployFtp } from '../src/ftp/deploy'
 import { createUploadFixture, deferred, uploadPathFor } from './helpers/upload'
 
 const ftpMock = vi.hoisted(() => ({
-  access: vi.fn(), ensureDir: vi.fn(), cd: vi.fn(), list: vi.fn(), uploadFrom: vi.fn(), downloadTo: vi.fn(), close: vi.fn(),
+  writeState: vi.fn(), size: vi.fn(), access: vi.fn(), ensureDir: vi.fn(), cd: vi.fn(), list: vi.fn(), uploadFrom: vi.fn(), downloadTo: vi.fn(), close: vi.fn(),
   constructor: vi.fn(), select: vi.fn(), checkbox: vi.fn(),
 }))
 vi.mock('basic-ftp', () => ({
@@ -19,7 +19,10 @@ vi.mock('basic-ftp', () => ({
     ensureDir(...args: unknown[]) { return ftpMock.ensureDir.apply(this, args) }
     cd(...args: unknown[]) { return ftpMock.cd.apply(this, args) }
     list(...args: unknown[]) { return ftpMock.list.apply(this, args) }
-    uploadFrom(...args: unknown[]) { return ftpMock.uploadFrom.apply(this, args) }
+    size = ftpMock.size
+    uploadFrom(...args: unknown[]) {
+      return (typeof args[0] === 'string' ? ftpMock.uploadFrom : ftpMock.writeState).apply(this, args)
+    }
     downloadTo(...args: unknown[]) { return ftpMock.downloadTo.apply(this, args) }
     close() { ftpMock.close.call(this) }
   },
@@ -32,6 +35,7 @@ beforeEach(() => {
   ftpMock.access.mockResolvedValue(undefined)
   ftpMock.ensureDir.mockResolvedValue(undefined)
   ftpMock.cd.mockResolvedValue(undefined)
+  ftpMock.size.mockRejectedValue({ code: 550 })
   ftpMock.list.mockResolvedValue([])
   ftpMock.uploadFrom.mockResolvedValue(undefined)
   ftpMock.select.mockRejectedValue(new Error('Unexpected interactive prompt'))
@@ -220,18 +224,18 @@ test('every FTP connection receives the configured FTPS mode and TLS options', a
 })
 
 test.each([
-  { autoUpload: true, singleBack: false, lists: false },
-  { autoUpload: true, singleBack: true, lists: true },
-  { autoUpload: false, singleBack: false, lists: true },
-  { autoUpload: false, singleBack: true, lists: true },
-])('requires a directory listing only when backup is possible ($autoUpload, $singleBack)', async ({ autoUpload, singleBack, lists }) => {
+  { autoUpload: true, singleBack: false },
+  { autoUpload: true, singleBack: true },
+  { autoUpload: false, singleBack: false },
+  { autoUpload: false, singleBack: true },
+])('failed FTP state inspection prevents all writes ($autoUpload, $singleBack)', async ({ autoUpload, singleBack }) => {
   const { outDir } = createUploadFixture({ 'index.html': 'asset' })
   ftpMock.select.mockResolvedValueOnce('是')
   ftpMock.list.mockRejectedValue(new Error('listing unavailable'))
   const result = await deployFtp({ ...deploymentOptions, outDir, autoUpload, singleBack, failOnError: false })
-  expect(result.success).toBe(!lists)
-  expect(ftpMock.list).toHaveBeenCalledTimes(lists ? 1 : 0)
-  expect(ftpMock.uploadFrom).toHaveBeenCalledTimes(lists ? 0 : 1)
+  expect(result.success).toBe(false)
+  expect(ftpMock.uploadFrom).not.toHaveBeenCalled()
+  expect(ftpMock.writeState).not.toHaveBeenCalled()
 })
 
 test.each([
@@ -313,4 +317,110 @@ test('rejects an ambiguous default server before opening a connection', async ()
   const ftps = ['one', 'two'].map((host) => ({ name: 'prod', host, user: 'user', password: 'password' }))
   await expect(deployFtp({ ...deploymentOptions, outDir, ftps, defaultFtp: 'prod' })).rejects.toThrow(/defaultFtp/)
   expect(ftpMock.access).not.toHaveBeenCalled()
+})
+
+function simulateFtpState() {
+  const states = new Map<string, Buffer>()
+  const files = new Map<string, number>([['index.html', 4], ['app.js', 3]])
+  ftpMock.writeState.mockImplementation(async (source: AsyncIterable<Buffer>, path: string) => {
+    const chunks = []
+    for await (const chunk of source) chunks.push(chunk)
+    states.set(path, Buffer.concat(chunks))
+  })
+  ftpMock.size.mockImplementation(async (path: string) => {
+    if (!states.has(path)) throw { code: 550 }
+    return states.get(path)!.length
+  })
+  ftpMock.list.mockImplementation(async () => {
+    const entries = Array.from(files, ([name, size]) => ({ name, type: 1, size }))
+    if (states.size) entries.push({ name: '.vite-upload.json', type: 1, size: states.values().next().value!.length })
+    return entries
+  })
+  ftpMock.downloadTo.mockImplementation(async (dest, path) => dest.end(states.get(path)))
+  return { files, states }
+}
+
+test('FTP skips unchanged files and their backups, repairs missing files and invalidates state before a forced deployment', async () => {
+  const { outDir } = createUploadFixture({ 'index.html': 'home', 'app.js': 'one' })
+  const options = { ...deploymentOptions, outDir }
+  const { files, states } = simulateFtpState()
+  await deployFtp(options)
+  expect(states.size).toBe(1)
+  ftpMock.uploadFrom.mockClear()
+  ftpMock.writeState.mockClear()
+  const repeat = await deployFtp({ ...options, singleBack: true })
+  expect(repeat).toMatchObject({ success: true, totalFiles: 2, skippedCount: 2, uploadedBytes: 0 })
+  expect(ftpMock.uploadFrom).not.toHaveBeenCalled()
+  expect(ftpMock.writeState).not.toHaveBeenCalled()
+  fs.writeFileSync(join(outDir, 'app.js'), 'two')
+  expect(await deployFtp({ ...options, singleBack: true })).toMatchObject({ skippedCount: 1, uploadedBytes: 3 })
+  expect(ftpMock.uploadFrom.mock.calls.map(([, name]) => name)).toEqual(['app.js'])
+  files.delete('app.js')
+  expect(await deployFtp(options)).toMatchObject({ skippedCount: 1, uploadedBytes: 3 })
+  files.set('app.js', 3)
+  expect(await deployFtp({ ...options, incremental: false })).toMatchObject({ skippedCount: 0, uploadedBytes: 7 })
+  expect(await deployFtp(options)).toMatchObject({ skippedCount: 0 })
+  states.set('/assets/.vite-upload.json', Buffer.from('{"format":"vite-plugin-upload/1","files":['))
+  expect(await deployFtp(options)).toMatchObject({ skippedCount: 0 })
+})
+
+test('interrupted FTP writes cannot cause a rollback to skip partially overwritten files', async () => {
+  const { outDir } = createUploadFixture({ 'app.js': 'one', 'index.html': 'home' })
+  const options = { ...deploymentOptions, outDir }
+  simulateFtpState()
+  await deployFtp(options)
+  fs.writeFileSync(join(outDir, 'app.js'), 'two')
+  fs.writeFileSync(join(outDir, 'index.html'), 'next')
+  ftpMock.uploadFrom.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('interrupted'))
+  expect(await deployFtp({ ...options, failOnError: false })).toMatchObject({ success: false })
+  fs.writeFileSync(join(outDir, 'app.js'), 'one')
+  fs.writeFileSync(join(outDir, 'index.html'), 'home')
+  ftpMock.uploadFrom.mockClear()
+  expect(await deployFtp(options)).toMatchObject({ success: true, skippedCount: 0 })
+  expect(ftpMock.uploadFrom.mock.calls.map(([, name]) => name)).toEqual(['app.js', 'index.html'])
+})
+
+test('FTP refuses local state collisions and aborts before overwrite if invalidation fails', async () => {
+  const { outDir } = createUploadFixture({ 'app.js': 'one' })
+  const options = { ...deploymentOptions, outDir }
+  simulateFtpState()
+  await deployFtp(options)
+  ftpMock.uploadFrom.mockClear()
+  fs.writeFileSync(join(outDir, 'app.js'), 'two')
+  ftpMock.writeState.mockRejectedValueOnce(new Error('read-only'))
+  await expect(deployFtp(options)).rejects.toThrow('Failed to deploy')
+  expect(ftpMock.uploadFrom).not.toHaveBeenCalled()
+  fs.writeFileSync(join(outDir, '.vite-upload.json'), 'local')
+  await expect(deployFtp(options)).rejects.toThrow('Reserved FTP')
+})
+
+test('does not replace an unrelated remote file or symlink at the reserved path', async () => {
+  const { outDir } = createUploadFixture({ 'app.js': 'one' })
+  const options = { ...deploymentOptions, outDir, failOnError: false }
+  const { states } = simulateFtpState()
+  states.set('/assets/.vite-upload.json', Buffer.from('personal data'))
+  expect(await deployFtp(options)).toMatchObject({ success: false })
+  ftpMock.list.mockResolvedValue([{ type: 3, name: '.vite-upload.json', size: 4 }])
+  expect(await deployFtp(options)).toMatchObject({ success: false })
+  expect(ftpMock.uploadFrom).not.toHaveBeenCalled()
+  expect(ftpMock.writeState).not.toHaveBeenCalled()
+})
+
+test.each([true, false])('SIZE 550 never bypasses ownership checks (incremental=%s)', async (incremental) => {
+  const { outDir } = createUploadFixture({ 'app.js': 'one' })
+  const { states } = simulateFtpState()
+  states.set('/assets/.vite-upload.json', Buffer.from('{"format":"other"}'))
+  ftpMock.size.mockRejectedValue({ code: 550 })
+  const result = await deployFtp({ ...deploymentOptions, outDir, incremental, failOnError: false })
+  expect(result.success).toBe(false)
+  expect(ftpMock.uploadFrom).not.toHaveBeenCalled()
+  expect(ftpMock.writeState).not.toHaveBeenCalled()
+})
+
+test('a snapshot hidden from the FTP listing stops deployment before writing', async () => {
+  const { outDir } = createUploadFixture({ 'app.js': 'one' })
+  ftpMock.size.mockResolvedValue(12)
+  await expect(deployFtp({ ...deploymentOptions, outDir, singleBack: true })).rejects.toThrow('Failed to deploy')
+  expect(ftpMock.uploadFrom).not.toHaveBeenCalled()
+  expect(ftpMock.writeState).not.toHaveBeenCalled()
 })

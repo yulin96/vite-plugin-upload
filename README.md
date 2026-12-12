@@ -151,6 +151,43 @@ deploy-ftp --config deploy-ftp.config.mjs
 deploy-oss --config deploy-oss.config.mjs
 ```
 
+## Incremental uploads
+
+FTP and OSS skip unchanged files by default when deployment is enabled. The Vite
+plugins still require `open: true`. To force a full upload, set `incremental: false`
+in the configuration or pass `--no-incremental` to either CLI. Use `--incremental`
+to override a disabled setting. Neither mode deletes obsolete remote files.
+
+- **OSS** stores the content MD5 in `x-oss-meta-vite-md5` on each object, including
+  multipart uploads. Up to 16 concurrent HEAD requests compare digests, sizes
+  and cache policies independently of upload `concurrency`. Transient query
+  failures are retried within `retryTimes`. A failed query only falls back to
+  uploading that object, subject to `overwrite`. Previously uploaded objects without this
+  metadata need one full upload. Public manifests always include the complete
+  filtered resource set. Unchanged manifests keep their shared version, and
+  local copies are still generated. `autoDelete` keeps skipped local files.
+- **FTP** reserves `.vite-upload.json` at each destination root. This file stores
+  fingerprints of relative paths and content, without credentials or a plain
+  list of file names. Allow the account to read and write it and list deployed
+  directories. Every deployment checks the destination listing, including
+  forced uploads. A failed listing or an unrecognized state file stops that
+  target before any file is uploaded. A SIZE error alone cannot establish
+  that a state file is missing.
+  Missing files, size changes and files with a reliable timestamp newer than
+  the snapshot are re-uploaded. Missing or recognizably truncated snapshots trigger a full
+  upload. A previous snapshot is invalidated before overwrites, even for forced
+  uploads. Only successful incremental deployments commit a new snapshot.
+  Unchanged files need no selected-file backup.
+- In a combined `vitePluginUpload()` deployment, FTP can reuse MD5 values
+  computed by OSS for unchanged files within that build. The plugin compares
+  file identity, size and timestamps before reuse. No cache is written to disk.
+- Keep each target under a single writer and serialize deployments, including CI.
+  Same-size edits outside the plugin can escape FTP detection. Force a full
+  upload after external changes. Keep local build files stable during deployment.
+- `uploadedBytes` counts successful file transfers, excluding skipped files,
+  FTP backups and FTP state traffic. FTP reports `skippedCount` per target and
+  overall. OSS marks unchanged results with `skipped: true` and `success: true`.
+
 ## FTP Configuration
 
 The configuration tables show Vite plugin defaults. Both direct APIs and both CLI commands default to `open: true`. Pass `open: false` in their configuration to disable deployment.
@@ -158,6 +195,7 @@ The configuration tables show Vite plugin defaults. Both direct APIs and both CL
 | Option            | Default          | Description                                                               |
 | :---------------- | :--------------- | :------------------------------------------------------------------------ |
 | `open`            | `false`          | Enable FTP upload. Use environment variables to avoid accidental uploads. |
+| `incremental`     | `true`           | Skip unchanged files using the FTP destination snapshot. |
 | `uploadPath`      | -                | FTP destination path. Supports `string` or `string[]`.                    |
 | `outDir`          | `'dist'`         | Local directory for CLI or direct API upload. |
 | `host`            | -                | FTP host address.                                                         |
@@ -185,6 +223,7 @@ The configuration tables show Vite plugin defaults. Both direct APIs and both CL
 | Option            | Default           | Description                                                               |
 | :---------------- | :---------------- | :------------------------------------------------------------------------ |
 | `open`            | `false`           | Enable OSS upload. Use environment variables to avoid accidental uploads. |
+| `incremental`     | `true`            | Skip unchanged files using OSS object metadata. |
 | `accessKeyId`     | -                 | OSS access key ID.                                                        |
 | `accessKeySecret` | -                 | OSS access key secret.                                                    |
 | `bucket`          | -                 | OSS bucket name.                                                          |
@@ -217,7 +256,6 @@ The configuration tables show Vite plugin defaults. Both direct APIs and both CL
 - FTP supports multiple upload paths and multiple FTP server configs.
 - FTP can back up remote files before uploading. If a timestamped backup already appears in the directory listing, the plugin adds a numeric suffix to preserve it. Concurrent deployments still need coordination.
 - With FTP `autoUpload: true`, multiple valid servers require `defaultFtp`. A single valid server is selected automatically; full backup is skipped unless selected-file backup is explicitly enabled with `singleBack`.
-- FTP with `autoUpload: true` and `singleBack: false` uploads without a remote directory listing.
 - Missing selected backup files are skipped. A listing, download or backup upload error stops that target before application files are overwritten, including when `failOnError: false` returns a failed result.
 - FTP scans and prepares local files once per deployment and reuses them for every target. Keep the output directory unchanged during deployment.
 - FTP and OSS upload resources first, then HTML only if all resources succeeded; OSS uploads its manifest last. This ordering reduces partial-release risks but is not a complete atomic remote deployment.
@@ -229,9 +267,9 @@ The configuration tables show Vite plugin defaults. Both direct APIs and both CL
 - Manifest HTML injection requires an absolute HTTP(S) `configBase`, or an absolute HTTP(S) `alias` combined with `uploadDir`.
 - OSS manifest file names must be relative paths inside `outDir` and cannot contain `.` or `..` path segments.
 - Manifest and mapped HTML output paths must not traverse symbolic links below `outDir` or overwrite hard-linked files.
-- Both uploaders can read linked resources outside the output directory. Only deploy trusted output trees. Standalone OSS `autoDelete` runs after the upload batch and does not descend into linked directories. It keeps failed files and removes successful ones, even when another file fails.
+- Both uploaders can read linked resources outside the output directory. Only deploy trusted output trees. Standalone OSS `autoDelete` runs after the upload batch and does not descend into linked directories. It keeps failed and unchanged files and removes newly uploaded ones, even when another file fails.
 - The OSS upload summary prints each manifest's full URL. `deployOss()` returns those URLs in `manifestUrls` and the first URL in `manifestUrl`.
-- With an FTP `alias`, the FTP summary lists successfully uploaded HTML pages. If the upload contains pages with manifest meta tags, the summary lists those pages. It displays `index.html` as its directory URL.
+- With an FTP `alias`, the FTP summary lists successfully deployed HTML pages, including unchanged ones. If the upload contains pages with manifest meta tags, the summary lists those pages. It displays `index.html` as its directory URL.
 - OSS `manifest: { run: './index.html' }` writes a runnable entry to the manifest. `run` supports `string` or `string[]`.
 - OSS `configBase` changes Vite output paths and manifest URLs.
 - Query parameters and fragments in OSS `configBase` are appended after the file path in manifest URLs. Vite uses the base address without the query or fragment for built assets.

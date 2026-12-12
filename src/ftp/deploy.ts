@@ -6,16 +6,17 @@ import { retryAsync } from '../shared/concurrency'
 import {
   finishDeployDisplay, logDeployError, prepareLocalFiles, renderDeploymentStart, timed, uploadTotals, type DebugTimingEntry,
 } from '../shared/deploy-output'
+import { deploymentHashes, type HashContext } from '../shared/deploy-plugin'
 import { compareCodeUnit, normalizeSlash, normalizeUrlLikeBase, toError } from '../shared/path'
 import { getLogSymbol } from '../shared/terminal'
 import { TerminalReporter } from '../shared/terminal-reporter'
-import { runUploadWithRetry, uploadBatch, type UploadWorker } from '../shared/upload-batch'
+import { runUploadWithRetry, uploadBatch, type UploadCandidate, type UploadWorker } from '../shared/upload-batch'
 import { createBackupFile, createSingleBackup, renderBackupPanel } from './backup'
+import { planFtpUpload, stateFile } from './incremental'
 import type { DeployFtpOption, DeployFtpResult, DeployTargetResult, FtpConfig, FtpConnectConfig, ValidFtpConfig } from './types'
 import { getFtpUploadFiles, normalizeFtpUploadPath, normalizeRemotePath, resolveFtpPageUrls } from './utils/file'
 
-interface LocalFile { filePath: string; relativeFilePath: string; size: number; error?: Error }
-interface FtpUploadTask extends LocalFile { name: string }
+type LocalFile = Omit<UploadCandidate, 'name'>
 
 const isValidFtp = (c: FtpConfig): c is ValidFtpConfig => Boolean(c.host?.trim() && c.user?.trim() && c.password?.trim())
 
@@ -32,11 +33,11 @@ const connectWithRetry = async (client: Client, cfg: FtpConnectConfig, maxRetrie
 }
 
 export const deployFtp = async (option: DeployFtpOption): Promise<DeployFtpResult> => {
-  const safe = (option || {}) as DeployFtpOption
+  const safe = (option || {}) as DeployFtpOption & HashContext
   const {
     open = true, outDir: optOutDir = 'dist', uploadPath = '', singleBack = false, singleBackFiles = ['index.html'],
     showBackFile = false, showUploadedFiles = false, debug = false, maxRetries = 3, retryDelay = 1000,
-    autoUpload = false, fancy = true, failOnError = true, concurrency = 4,
+    [deploymentHashes]: hashes, incremental = true, autoUpload = false, fancy = true, failOnError = true, concurrency = 4,
   } = safe
   const outDir = normalizeSlash(path.resolve(optOutDir))
   if (!open) return { success: true, targets: [], outDir, totalFiles: 0, failedCount: 0 }
@@ -80,24 +81,25 @@ export const deployFtp = async (option: DeployFtpOption): Promise<DeployFtpResul
   const localStart = Date.now()
   let localFiles: LocalFile[]
   try {
-    localFiles = await prepareLocalFiles(getFtpUploadFiles(outDir), concurrency, (rel) => ({ filePath: normalizeSlash(path.resolve(outDir, rel)) }))
+    const files = getFtpUploadFiles(outDir)
+    if (files.some((file) => file.split('/')[0].toLowerCase() === stateFile)) throw new Error(`Reserved FTP state path: ${stateFile}`)
+    localFiles = await prepareLocalFiles(files, concurrency, (rel) =>
+      ({ filePath: normalizeSlash(path.resolve(outDir, rel)) }), incremental, hashes)
     localFiles.sort((a, b) => a.error || b.error ? Number(Boolean(b.error)) - Number(Boolean(a.error)) : compareCodeUnit(a.relativeFilePath, b.relativeFilePath))
   } catch (error) {
     const err = toError(error)
     console.log(`${getLogSymbol('danger')} ${err.message}`)
     if (failOnError) throw err
     return { success: false, outDir, totalFiles: 0, failedCount: 1, targets: [{ name: 'local output', totalFiles: 0, failedCount: 1, error: err }] }
-  }
+  } finally { hashes?.clear() }
   const localPrepareMs = Date.now() - localStart
 
-  const uploadFiles = async (connectConfig: FtpConnectConfig, targetDir: string, preflightClient: Client) => {
-    const tPrep = Date.now()
-    const candidates: FtpUploadTask[] = localFiles.map((f) => ({ ...f, name: normalizeRemotePath(targetDir, f.relativeFilePath) }))
-    const debugEntries: DebugTimingEntry[] = [{ label: '生成上传任务', durationMs: Date.now() - tPrep, detail: `${localFiles.filter((f) => !f.error).length} 个文件`, group: '前置操作' }]
+  const uploadFiles = async (connectConfig: FtpConnectConfig, targetDir: string, preflightClient: Client, candidates: UploadCandidate[]) => {
+    const debugEntries: DebugTimingEntry[] = []
     const metrics = { connectMs: 0, rootDirMs: 0, switchDirMs: 0, uploadMs: 0 }
     const ensuredDirs = new Map<string, Promise<void>>()
 
-    const runWorker = async (worker: UploadWorker<FtpUploadTask>, seed?: Client) => {
+    const runWorker = async (worker: UploadWorker<UploadCandidate>, seed?: Client) => {
       const client = seed ?? new Client()
       let connected = Boolean(seed), rooted = Boolean(seed), curDir = ''
 
@@ -189,13 +191,18 @@ export const deployFtp = async (option: DeployFtpOption): Promise<DeployFtpResul
       spinner?.stop()
       await timed(debugEntries, '确认目标目录', () => preflightClient.ensureDir(targetDir), { group: '前置操作', detail: targetDir })
 
-      if (singleBack || !autoUpload) {
-        const fileList = await timed(debugEntries, '读取远端文件', () => preflightClient.list(), { group: '前置操作', detail: (l) => `${l.length} 个` })
-        const shouldBackup = fileList.length > 0 && (singleBack || (await select({ message: `是否备份 ${displayName} 的远程文件`, choices: ['否', '是'], default: '否' })) === '是')
+      const candidates = localFiles.map((f) => ({ ...f, name: normalizeRemotePath(targetDir, f.relativeFilePath) }))
+      const plan = await timed(debugEntries, '对比远端文件', () =>
+        planFtpUpload(preflightClient, targetDir, candidates, incremental))
+      if (plan.changed.length && (singleBack || !autoUpload)) {
+        const fileList = plan.listing
+        const backupFiles = !incremental ? singleBackFiles : singleBackFiles.filter((file) =>
+          plan.changed.some((task) => task.name === normalizeRemotePath(targetDir, path.posix.normalize(normalizeSlash(file)))))
+        const shouldBackup = fileList.length > 0 && (singleBack ? backupFiles.length > 0 : (await select({ message: `是否备份 ${displayName} 的远程文件`, choices: ['否', '是'], default: '否' })) === '是')
         if (shouldBackup) {
           const summary = await timed(debugEntries, '执行备份', () =>
             singleBack
-              ? createSingleBackup(preflightClient, targetDir, normalizedAlias, singleBackFiles, showBackFile, reporter, fileList)
+              ? createSingleBackup(preflightClient, targetDir, normalizedAlias, backupFiles, showBackFile, reporter, fileList)
               : createBackupFile(preflightClient, targetDir, normalizedAlias, showBackFile, reporter, fileList),
           { group: '前置操作', detail: (s) => (s ? `${s.items.length} 个备份文件` : '未生成备份') })
           if (summary) console.log(renderBackupPanel(summary))
@@ -204,15 +211,17 @@ export const deployFtp = async (option: DeployFtpOption): Promise<DeployFtpResul
         }
       }
 
-      const { results, debugEntries: uploadDebug } = await uploadFiles(connectConfig, targetDir, preflightClient)
+      await plan.invalidate()
+      const { results, debugEntries: uploadDebug } = await uploadFiles(connectConfig, targetDir, preflightClient, candidates)
       if (debug) debugEntries.push(...uploadDebug)
       const totals = uploadTotals(results)
+      if (!totals.failedCount) await plan.commit()
       const pageUrls = await resolveFtpPageUrls(normalizedAlias, targetDir, results, pageMapping)
       finishDeployDisplay(results, totals, startTime, {
         showUploadedFiles, debug, debugEntries,
         extraRows: pageUrls.map((url) => ({ label: '访问', value: chalk.cyan(url) })),
       })
-      return { name: resultName, totalFiles: results.length, failedCount: totals.failedCount }
+      return { name: resultName, totalFiles: results.length, failedCount: totals.failedCount, skippedCount: results.length - plan.changed.length, uploadedBytes: totals.uploadedBytes }
     } catch (error) {
       spinner?.stop()
       logDeployError(error, debug, debugEntries, startTime)
@@ -248,6 +257,8 @@ export const deployFtp = async (option: DeployFtpOption): Promise<DeployFtpResul
   if (!showUploadedFiles) console.log()
   return {
     success: failedTargets.length === 0, targets, outDir,
+    skippedCount: targets.reduce((s, t) => s + (t.skippedCount ?? 0), 0),
+    uploadedBytes: targets.reduce((s, t) => s + (t.uploadedBytes ?? 0), 0),
     totalFiles: targets.reduce((s, t) => s + t.totalFiles, 0),
     failedCount: targets.reduce((s, t) => s + t.failedCount, 0),
   }

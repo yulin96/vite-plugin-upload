@@ -37,6 +37,9 @@ test('build emits every declared runtime, type and CLI entry', async () => {
   for (const [command, target] of Object.entries(packageJson.bin)) {
     const bin = builtPath(target)
     expect(readFileSync(bin, 'utf8')).toMatch(/^#!\/usr\/bin\/env node/)
-    expect(execFileSync(process.execPath, [bin, '--help'], { encoding: 'utf8' })).toContain(`  ${command} --config`)
+    const help = execFileSync(process.execPath, [bin, '--help'], { encoding: 'utf8' })
+    expect(help).toContain(`  ${command} --config`)
+    expect(help).toContain('--incremental')
+    expect(help).toContain('--no-incremental')
   }
 }, 20_000)

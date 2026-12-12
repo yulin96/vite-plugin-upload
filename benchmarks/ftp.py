@@ -26,7 +26,7 @@ for (let round = 0; round < 6; round++) {
     const start = performance.now()
     const result = await deployFtp({
       outDir, host: '127.0.0.1', port: Number(port), user: 'bench', password: 'bench',
-      uploadPath: '/site', autoUpload: true, singleBack: false, fancy: false,
+      uploadPath: '/site', autoUpload: true, singleBack: false, incremental: false, fancy: false,
     })
     const elapsed = performance.now() - start
     assert.equal(result.success, true)

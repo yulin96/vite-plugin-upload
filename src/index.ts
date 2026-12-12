@@ -4,6 +4,7 @@ import type { DeployFtpOption, vitePluginDeployFtpOption } from './ftp'
 import vitePluginDeployOss, { defineDeployConfig as defineDeployOssConfig, deployOss } from './oss'
 import type { DeployOssOption, vitePluginDeployOssOption } from './oss'
 import type { DeployOssResult } from './oss/types'
+import { deploymentHashes, type HashContext } from './shared/deploy-plugin'
 
 export { defineDeployFtpConfig, defineDeployOssConfig, deployFtp, deployOss, vitePluginDeployFtp, vitePluginDeployOss }
 export const defineUploadConfig = (option: VitePluginUploadOption): VitePluginUploadOption => option
@@ -16,17 +17,23 @@ export interface VitePluginUploadOption {
 
 export function vitePluginUpload(option: VitePluginUploadOption): Plugin[] {
   const plugins: Plugin[] = []
-  const deferCleanup = Boolean(option.oss && option.oss.open && option.oss.autoDelete && !option.oss.manifest && option.ftp && option.ftp.open)
+  const { oss, ftp } = option
+  const combined = oss && oss.open && ftp && ftp.open
+  const deferCleanup = combined && oss.autoDelete && !oss.manifest
+  const shared: HashContext = {}
+  if (combined && ftp.incremental !== false && (oss.incremental !== false || oss.manifest)) {
+    shared[deploymentHashes] = new Map()
+  }
   let ossDeployment: DeployOssResult | undefined
 
-  if (option.oss) {
+  if (oss) {
     plugins.push(vitePluginDeployOss(
-      deferCleanup ? { ...option.oss, autoDelete: false } : option.oss,
+      { ...oss, ...shared, ...(deferCleanup ? { autoDelete: false } : {}) },
       deferCleanup ? (result) => { ossDeployment = result } : undefined,
     ))
   }
-  if (option.ftp) {
-    plugins.push(vitePluginDeployFtp(option.ftp, deferCleanup ? async (result) => {
+  if (ftp) {
+    plugins.push(vitePluginDeployFtp({ ...ftp, ...shared }, deferCleanup ? async (result) => {
       const pending = ossDeployment
       ossDeployment = undefined
       if (result.success && result.targets.length > 0 && pending?.success) {

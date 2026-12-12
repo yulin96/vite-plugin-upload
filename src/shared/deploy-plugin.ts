@@ -2,6 +2,11 @@ import { resolve } from 'node:path'
 import type { Plugin, UserConfig } from 'vite'
 import { normalizeSlash } from './path'
 
+// Passed through the plugin option spreads only, never exposed as a user setting.
+export const deploymentHashes = Symbol('deploymentHashes')
+export type FileHashes = Map<string, { identity: string; md5: string }>
+export interface HashContext { [deploymentHashes]?: FileHashes }
+
 export function createDeployPlugin(
   name: string,
   open: boolean,

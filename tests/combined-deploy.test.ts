@@ -1,13 +1,14 @@
 import fc from 'fast-check'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { build, type Plugin } from 'vite'
 import { beforeEach, expect, test, vi } from 'vitest'
+import * as sharedFs from '../src/shared/fs'
 import { vitePluginUpload } from '../src/index'
 import { createUploadFixture, uploadPathFor } from './helpers/upload'
 
 const remote = vi.hoisted(() => ({ put: vi.fn(), uploadFrom: vi.fn() }))
-vi.mock('ali-oss', () => ({ default: class { put = remote.put } }))
+vi.mock('ali-oss', () => ({ default: class { put = remote.put; async head() { throw { status: 404 } } } }))
 vi.mock('basic-ftp', () => ({
   FileType: { File: 1, Directory: 2, SymbolicLink: 3 },
   Client: class {
@@ -15,8 +16,12 @@ vi.mock('basic-ftp', () => ({
     async access() {}
     async ensureDir() {}
     async cd() {}
+    async size() { throw { code: 550 } }
     async list() { return [] }
-    uploadFrom = remote.uploadFrom
+    async uploadFrom(file: unknown, name: string) {
+      if (typeof file === 'string') return remote.uploadFrom(file, name)
+      expect(name).toMatch(/\/\.vite-upload\.json$/)
+    }
     close() {}
   },
 }))
@@ -214,4 +219,28 @@ test('does not guess a deployment target when several outputs bypass build.outDi
   })).rejects.toThrow(/multiple output directories/)
   expect(remote.put).not.toHaveBeenCalled()
   expect(remote.uploadFrom).not.toHaveBeenCalled()
+})
+
+test('combined deployment hashes shared files once, detects replacements and discards hashes between builds', async () => {
+  const { outDir } = createUploadFixture({ 'a.js': 'one', 'b.js': 'two', 'index.html': 'home' })
+  const plugins = vitePluginUpload({
+    oss: { open: true, bucket: 'bucket', region: 'oss-cn-hangzhou', accessKeyId: 'id', accessKeySecret: 'secret', uploadDir: 'assets' },
+    ftp: { open: true, host: 'example.com', user: 'user', password: 'password', uploadPath: '/site', autoUpload: true },
+  })
+  const md5 = vi.spyOn(sharedFs, 'getFileMd5')
+  const counts = (name: string) => md5.mock.calls.filter(([file]) => file === uploadPathFor(outDir, name)).length
+  try {
+    configure(plugins, outDir)
+    await hook(plugins[0].closeBundle).call({} as never)
+    writeFileSync(join(outDir, 'replacement'), 'new')
+    renameSync(join(outDir, 'replacement'), join(outDir, 'b.js'))
+    await hook(plugins[1].closeBundle).call({} as never)
+    expect(counts('a.js')).toBe(1)
+    expect(counts('b.js')).toBe(2)
+    expect(counts('index.html')).toBe(1)
+    configure(plugins, outDir)
+    for (const plugin of plugins) await hook(plugin.closeBundle).call({} as never)
+    expect(counts('a.js')).toBe(2)
+    expect(counts('b.js')).toBe(3)
+  } finally { md5.mockRestore() }
 })
