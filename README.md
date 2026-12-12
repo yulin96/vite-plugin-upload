@@ -151,10 +151,13 @@ deploy-oss --config deploy-oss.config.mjs
 
 ## FTP Configuration
 
+The configuration tables show Vite plugin defaults. Both direct APIs and both CLI commands default to `open: true`. Pass `open: false` in their configuration to disable deployment.
+
 | Option            | Default          | Description                                                               |
 | :---------------- | :--------------- | :------------------------------------------------------------------------ |
 | `open`            | `false`          | Enable FTP upload. Use environment variables to avoid accidental uploads. |
 | `uploadPath`      | -                | FTP destination path. Supports `string` or `string[]`.                    |
+| `outDir`          | `'dist'`         | Local directory for CLI or direct API upload. |
 | `host`            | -                | FTP host address.                                                         |
 | `port`            | `21`             | FTP port.                                                                 |
 | `user`            | -                | FTP username.                                                             |
@@ -164,8 +167,11 @@ deploy-oss --config deploy-oss.config.mjs
 | `autoUpload`      | `false`          | Run without interactive prompts; selected-file backup remains enabled when configured. |
 | `singleBack`      | `false`          | Back up selected files before upload.                                     |
 | `singleBackFiles` | `['index.html']` | Files to back up when `singleBack` is enabled.                            |
+| `showBackFile`    | `false`          | Print the backup file list. |
+| `maxRetries`      | `3`              | Maximum attempts per connection or transfer, including the first attempt. |
+| `retryDelay`      | `1000`           | Base retry delay in milliseconds, multiplied by the retry number. |
 | `ftps`            | -                | Multiple FTP server configs.                                              |
-| `defaultFtp`      | -                | Default FTP config name.                                                  |
+| `defaultFtp`      | -                | Default FTP config name. Must identify one server.                        |
 | `concurrency`     | `4`              | Number of simultaneous uploads.                                           |
 | `failOnError`     | `true`           | Fail the build when upload fails.                                         |
 | `debug`           | `false`          | Print debug timing.                                                       |
@@ -183,13 +189,15 @@ deploy-oss --config deploy-oss.config.mjs
 | `region`          | -                 | OSS region, e.g. `oss-cn-beijing`.                                        |
 | `outDir`          | `'dist'`          | Local directory for CLI or direct API upload.                             |
 | `concurrency`     | `5`               | Number of simultaneous file uploads.                                      |
+| `retryTimes`      | `3`               | Maximum attempts per file, including the first attempt. |
+| `noCache`         | `false`           | Send no-cache headers for all resources. HTML always uses no-cache. |
 | `multipartThreshold` | `10485760`     | Use multipart upload at or above this file size in bytes.                 |
 | `partSize`        | `1048576`         | Multipart part size in bytes; integer >= 102400.                          |
 | `multipartConcurrency` | `min(concurrency, 4)` | Concurrent parts per multipart file, configured independently of file concurrency. |
 | `uploadDir`       | -                 | Target directory in OSS.                                                  |
 | `configBase`      | -                 | Updates Vite asset base and manifest URLs.                                |
 | `alias`           | -                 | URL alias used by manifest.                                               |
-| `skip`            | `'**/index.html'` | Files to skip.                                                            |
+| `skip`            | `'**/index.html'` without manifests, `[]` with manifests | Glob or array of globs relative to `outDir`. Use `[]` to disable filtering. |
 | `overwrite`       | `true`            | Whether to overwrite existing OSS files.                                  |
 | `autoDelete`      | `false`           | Delete local files after successful upload.                               |
 | `manifest`        | `false`           | Generate manifests and configured entry pages in Vite builds. Upload them when `open` is enabled. |
@@ -200,11 +208,12 @@ deploy-oss --config deploy-oss.config.mjs
 
 ## Important Behaviors
 
-- Uploads run after Vite finishes building.
-- When `open: false`, upload logic and required-option validation are skipped.
+- In the Vite plugins, uploads and local manifest generation run only after files are written. In-memory builds (`build.write: false`) skip both.
+- With one output directory, the plugin uses the directory Vite actually wrote. With several, it uses `build.outDir` if that directory was written and reports a configuration error otherwise.
+- When `open: false`, upload credentials are not required. Vite still validates and generates configured local manifests.
 - An enabled deployment fails when `outDir` is missing, unreadable, not a directory, or contains no files to upload.
 - FTP supports multiple upload paths and multiple FTP server configs.
-- FTP can back up remote files before uploading.
+- FTP can back up remote files before uploading. If a timestamped backup already appears in the directory listing, the plugin adds a numeric suffix to preserve it. Concurrent deployments still need coordination.
 - With FTP `autoUpload: true`, multiple valid servers require `defaultFtp`. A single valid server is selected automatically; full backup is skipped unless selected-file backup is explicitly enabled with `singleBack`.
 - FTP with `autoUpload: true` and `singleBack: false` uploads without a remote directory listing.
 - Missing selected backup files are skipped. A listing, download or backup upload error stops that target before application files are overwritten, including when `failOnError: false` returns a failed result.
@@ -212,11 +221,13 @@ deploy-oss --config deploy-oss.config.mjs
 - FTP and OSS upload resources first, then HTML only if all resources succeeded; OSS uploads its manifest last. This ordering reduces partial-release risks but is not a complete atomic remote deployment.
 - In `vitePluginUpload()` with both uploads enabled, OSS `autoDelete` runs only after both deployments succeed. FTP failure or cancellation preserves the local OSS files.
 - OSS multipart retries resume from the latest checkpoint in the current deployment. Restarting the process starts a new upload.
-- OSS `manifest: true` keeps local files and ignores the default `skip`.
+- Enabling OSS manifests keeps local files and disables only the default `**/index.html` exclusion. Explicit `skip` patterns apply to uploaded resources and to the resource lists in both local and remote manifests. For example, `skip: ['**/*.map', 'private/']` keeps source maps and private files out of both.
+- The manifest files themselves are still generated. If `skip` excludes every resource, a mapped `html` page, a `generateHtml` page, or its redirect target, manifest preparation fails before uploading.
 - For a single manifest configured with `true` or an object, omitting `html` and `generateHtml` adds its public URL to each HTML entry processed by Vite during deployment.
 - Manifest HTML injection requires an absolute HTTP(S) `configBase`, or an absolute HTTP(S) `alias` combined with `uploadDir`.
 - OSS manifest file names must be relative paths inside `outDir` and cannot contain `.` or `..` path segments.
-- OSS manifest paths must not traverse symbolic links below `outDir`.
+- Manifest and mapped HTML output paths must not traverse symbolic links below `outDir` or overwrite hard-linked files.
+- Both uploaders can read linked resources outside the output directory. Only deploy trusted output trees. Standalone OSS `autoDelete` runs after the upload batch and does not descend into linked directories. It keeps failed files and removes successful ones, even when another file fails.
 - The OSS upload summary prints each manifest's full URL. `deployOss()` returns those URLs in `manifestUrls` and the first URL in `manifestUrl`.
 - With an FTP `alias`, the FTP summary lists successfully uploaded HTML pages. If the upload contains pages with manifest meta tags, the summary lists those pages. It displays `index.html` as its directory URL.
 - OSS `manifest: { run: './index.html' }` writes a runnable entry to the manifest. `run` supports `string` or `string[]`.
@@ -226,7 +237,7 @@ deploy-oss --config deploy-oss.config.mjs
 
 ### Multiple Electron entry points
 
-Pass an array to `manifest` when different devices need different startup pages. In a Vite build, the first item defaults to `html: 'index.html'` when both `html` and `generateHtml` are omitted. Use `html` for a Vite HTML entry or an HTML file copied from `public`. Use `generateHtml` to have the uploader create the HTML file inside `outDir`. The uploader sets one `vite-plugin-upload-manifest` meta tag in each mapped page. All manifests share the same version and resource list.
+Pass an array to `manifest` when different devices need different startup pages. In a Vite build, the first item defaults to `html: 'index.html'` when both `html` and `generateHtml` are omitted. Use `html` for a Vite HTML entry or an HTML file copied from `public`. Use `generateHtml` to have the uploader create the HTML file inside `outDir`. The uploader validates all mapped pages before writing any changes, then sets one `vite-plugin-upload-manifest` meta tag in each mapped page. All manifests share the same version and resource list.
 
 ```ts
 manifest: [
@@ -238,6 +249,10 @@ manifest: [
 In Electron, use the public URL of the device's HTML entry or its manifest. In a browser, the generated page redirects to the first `run` entry and preserves its query and fragment. If `run` is empty, the generated page redirects to `index.html`. The redirect must point to an existing output file. `generateHtml` replaces only pages previously generated by the plugin.
 
 With `open: false`, a Vite build still generates the configured files locally. Local manifests use relative resource URLs. HTML entries configured with `html` or `generateHtml` link to their manifests relative to the HTML file.
+
+## TypeScript migration
+
+The FTP entry no longer exports the legacy `UploadTask` and `UploadTaskGroup` types. Use `DeployFtpResult` for deployment results and `DeployTargetResult` for per-target summaries. The OSS entry still exports its own `UploadTask` type.
 
 ## Local Test Methods
 
@@ -254,7 +269,7 @@ pnpm typecheck
 pnpm test:run
 ```
 
-Tests use Vitest 5 (Node.js >= 22.12). Unit tests live alongside source files
+Use Node.js 22.18+ on the 22.x line, 24.11+ on the 24.x line, or 26+ for the full test and build toolchain. Tests use Vitest 5. Unit tests live alongside source files
 in `src/**/*.test.ts`; integration tests live in `tests/**/*.test.ts` and exercise
 local filesystem workflows with mocked OSS/FTP clients (no remote uploads).
 
@@ -266,7 +281,7 @@ local filesystem workflows with mocked OSS/FTP clients (no remote uploads).
 
 The suite includes generated regression tests and validates the built package entry points. See [HANDOFF.MD](HANDOFF.MD) for the FTP benchmark and the behavior audit.
 
-Playground build checks without upload:
+For a playground build without uploads, leave `DEPLOY_FTP`, `DEPLOY_OSS` and `DEPLOY_ALL` unset or set them to `0`.
 
 ```bash
 pnpm build:test

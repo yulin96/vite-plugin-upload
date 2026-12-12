@@ -9,23 +9,48 @@ export function createDeployPlugin(
   configure?: (config: UserConfig) => void,
 ) {
   let buildFailed = false, configured = false, outDir: string | undefined
+  let outputWritten = false
+  const outputs = new Set<string>()
   const isEnabled = () => configured && !buildFailed
   const plugin: Plugin = {
     name,
     apply: 'build',
     enforce: 'post',
-    buildStart() { buildFailed = false },
+    // Vite can start each output separately and close them all together.
+    buildStart() { buildFailed = false; outputWritten = false },
     buildEnd(error) { if (error) buildFailed = true },
+    renderStart() { outputWritten = false },
+    renderError() { buildFailed = true },
     config(config) {
-      if (!open || buildFailed) return
+      if (!open) return
       configured = true
       configure?.(config)
     },
     configResolved(config) { outDir = normalizeSlash(resolve(config.root, config.build.outDir)) },
+    // closeBundle also runs after output errors and in-memory builds.
+    writeBundle: {
+      sequential: true,
+      order: 'post',
+      handler(output) {
+        if (!isEnabled() || !outDir) return
+        outputs.add(output.dir ? normalizeSlash(resolve(output.dir)) : outDir)
+        outputWritten = true
+      },
+    },
     closeBundle: {
       sequential: true,
       order: 'post',
-      async handler() { if (isEnabled() && outDir !== undefined) await deploy(outDir) },
+      async handler() {
+        const directories = [...outputs]
+        outputs.clear()
+        if (!isEnabled() || !outputWritten) return
+        outputWritten = false
+        if (directories.length === 1) return deploy(directories[0])
+        if (!outDir || !directories.includes(outDir)) {
+          throw new Error(`${name}: multiple output directories, none matches build.outDir`)
+        }
+        await deploy(outDir)
+      },
     },
   }
   return { plugin, isEnabled }

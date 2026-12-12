@@ -93,3 +93,23 @@ test('handles dotfiles, skips directories, and blocks drive-letter paths in sing
   expect(result?.items[0]).toMatch(/^\/site\/\.htaccess\.\d{8}_\d{6}$/)
   expect(client.downloadTo).toHaveBeenCalledTimes(1)
 })
+
+test.each(['zip', 'selected'])('preserves existing backups from the same second for %s', async (kind) => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  vi.setSystemTime(new Date(2026, 11, 12, 19, 30, 0))
+  try {
+    const client = createClient()
+    const names = ['index.html', 'index.20261212_193000.html', 'backup_20261212_193000.zip', 'backup_20261212_193000_1.zip']
+    client.list.mockResolvedValue(names.map((name) => ({ name, type: FileType.File, size: 3 })))
+    client.downloadTo.mockImplementation(async (file: string) => writeFileSync(file, 'old'))
+    const ftp = client as unknown as Client
+    if (kind === 'zip') await createBackupFile(ftp, '/site', '')
+    else await createSingleBackup(ftp, '/site', '', ['index.html'])
+    expect(client.list).toHaveBeenCalledTimes(1)
+    expect(client.downloadTo.mock.calls.map(([, name]) => name)).toEqual(
+      kind === 'zip' ? ['/site/index.html', '/site/index.20261212_193000.html'] : ['/site/index.html'],
+    )
+    const expected = kind === 'zip' ? '/site/backup_20261212_193000_2.zip' : '/site/index.20261212_193000_1.html'
+    expect(client.uploadFrom).toHaveBeenCalledExactlyOnceWith(expect.any(String), expected)
+  } finally { vi.useRealTimers() }
+})

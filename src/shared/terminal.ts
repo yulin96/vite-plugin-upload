@@ -1,17 +1,7 @@
 import chalk from 'chalk'
-import cliTruncate from 'cli-truncate'
 import logSymbols from 'log-symbols'
-import stringWidth from 'string-width'
-import wrapAnsi from 'wrap-ansi'
 
-export interface TerminalRow { label: string; value: string; preserveValue?: boolean; wrapValue?: boolean }
-type PanelTone = 'info' | 'success' | 'muted' | 'warning' | 'danger'
-
-const TONE: Record<PanelTone, (s: string) => string> = {
-  info: chalk.cyan, success: chalk.green, muted: chalk.gray, warning: chalk.yellow, danger: chalk.red,
-}
 const SYMBOLS = { success: logSymbols.success, warning: logSymbols.warning, danger: logSymbols.error } as const
-const cleanLabel = (s: string) => s.replace(/[:：]\s*$/, '')
 
 export const formatBytes = (bytes: number): string => {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
@@ -37,32 +27,6 @@ export const buildCapsuleBar = (ratio: number, width = 30): string => {
   return `${filled > 0 ? chalk.cyan('━'.repeat(filled)) : ''}${filled < width ? chalk.dim('─'.repeat(width - filled)) : ''}`
 }
 
-export const renderPanel = (
-  title: string,
-  rows: TerminalRow[],
-  tone: PanelTone = 'info',
-  footer?: string,
-  terminalWidth = process.stdout?.columns || 100,
-): string => {
-  const inner = Math.max(20, Math.min(84, terminalWidth - 2))
-  const labelW = rows.reduce((m, r) => Math.max(m, stringWidth(cleanLabel(r.label))), 0)
-  const lines = [TONE[tone](chalk.bold(cliTruncate(title, inner, { position: 'end' })))]
-  for (const row of rows) {
-    const label = cleanLabel(row.label)
-    const prefix = `  ${label}${' '.repeat(Math.max(0, labelW - stringWidth(label)))}  `
-    const pW = stringWidth(prefix), avail = Math.max(8, inner - pW)
-    if (!row.preserveValue) lines.push(`${chalk.gray(prefix)}${cliTruncate(row.value, avail, { position: 'middle' })}`)
-    else if (row.wrapValue === false) lines.push(`${chalk.gray(prefix)}${row.value}`)
-    else {
-      const [first = '', ...rest] = wrapAnsi(row.value, avail, { hard: true, trim: false, wordWrap: false }).split('\n')
-      lines.push(`${chalk.gray(prefix)}${first}`, ...rest.map((l) => `${' '.repeat(pW)}${l}`))
-    }
-  }
-  if (footer) lines.push('', chalk.gray(cliTruncate(footer, inner, { position: 'middle' })))
-  return lines.join('\n')
-}
-
 export const renderInlineStats = (items: Array<string | false | null | undefined>): string =>
   items.filter(Boolean).join(chalk.gray(' · '))
-export const getPanelDot = (tone: PanelTone = 'success'): string => TONE[tone]('●')
 export const getLogSymbol = (tone: keyof typeof SYMBOLS): string => SYMBOLS[tone]

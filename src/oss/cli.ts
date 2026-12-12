@@ -24,7 +24,7 @@ runDeployCli<DeployOssOption>({
     '--partSize': { rule: 'number', arg: '<bytes>', desc: 'Multipart part size, default 1048576' },
     '--multipartConcurrency': { rule: 'number', arg: '<number>', desc: 'Concurrent parts per file' },
     '--multipartThreshold': { rule: 'number', arg: '<bytes>', desc: 'Multipart upload threshold' },
-    '--retryTimes': { rule: 'number', arg: '<number>', desc: 'Retry times' },
+    '--retryTimes': { rule: 'number', arg: '<number>', desc: 'Maximum attempts, default 3' },
     '--auto-delete': { rule: { key: 'autoDelete', value: true }, desc: 'Delete local files after upload' },
     '--show-uploaded-files': { rule: { key: 'showUploadedFiles', value: true }, desc: 'Print uploaded file list' },
     '--debug': { rule: { key: 'debug', value: true }, desc: 'Show debug timing' },

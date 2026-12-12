@@ -9,7 +9,6 @@ await deployOss({
 
   outDir: 'playground/__dist__',
   uploadDir: '/test/vite-plugin-upload/oss/__direct-api__/',
-  skip: ['**/*.html', '**/pluginWebUpdateNotice/**'],
   overwrite: true,
   autoDelete: false,
   manifest: true,

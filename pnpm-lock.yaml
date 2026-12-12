@@ -11,6 +11,9 @@ importers:
       '@inquirer/prompts':
         specifier: ^8.4.3
         version: 8.5.2(@types/node@25.9.4)
+      '@types/ali-oss':
+        specifier: ^6.23.3
+        version: 6.23.3
       ali-oss:
         specifier: ^6.23.0
         version: 6.23.0
@@ -35,16 +38,10 @@ importers:
       vite:
         specifier: ^6.0.3 || ^7 || ^8
         version: 8.0.16(@types/node@25.9.4)(jiti@2.7.0)(yaml@2.9.0)
-      wrap-ansi:
-        specifier: ^10.0.0
-        version: 10.0.0
       yazl:
         specifier: ^3.3.1
         version: 3.3.1
     devDependencies:
-      '@types/ali-oss':
-        specifier: ^6.23.3
-        version: 6.23.3
       '@types/node':
         specifier: ^25.6.2
         version: 25.9.4

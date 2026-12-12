@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import fc from 'fast-check'
 import type OSS from 'ali-oss'
 import { stripVTControlCharacters } from 'node:util'
-import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, linkSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { build } from 'vite'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
@@ -373,19 +373,10 @@ test.each(['../outside.json', 'nested/../../outside.json', '/tmp/outside.json', 
     const outDir = createUploadFixture().outDir
     writeFileSync(join(outDir, 'a.js'), 'a')
 
-    try {
-      await expect(
-        deployOss({
-          ...deploymentOptions,
-          outDir,
-          manifest: { fileName },
-          retryTimes: 1,
-          fancy: false,
-        }),
-      ).rejects.toThrow('manifest.fileName')
-      expect(ossMock.put).not.toHaveBeenCalled()
-    } finally {
-      }
+    await expect(deployOss({
+      ...deploymentOptions, outDir, manifest: { fileName },
+    })).rejects.toThrow('manifest.fileName')
+    expect(ossMock.put).not.toHaveBeenCalled()
   },
 )
 
@@ -483,17 +474,72 @@ test('keeps failed files locally while deleting only successful uploads', async 
   expect(readFileSync(join(outDir, 'bad.js'), 'utf8')).toBe('b')
 })
 
-test('uploads HTML and retains sources when manifest overrides skip and autoDelete', async () => {
+test('uploads HTML by default and retains sources when manifest overrides autoDelete', async () => {
   const outDir = createUploadFixture().outDir
   writeFileSync(join(outDir, 'index.html'), 'html')
   writeFileSync(join(outDir, 'oss-manifest.json'), 'stale manifest')
   ossMock.put.mockResolvedValue({ res: { status: 200 } })
-  await deployOss({ ...deploymentOptions, outDir, manifest: true, autoDelete: true, skip: '**/*' })
+  await deployOss({ ...deploymentOptions, outDir, manifest: true, autoDelete: true })
   expect(ossMock.put.mock.calls.map(([name]) => name)).toEqual(['assets/index.html', 'assets/oss-manifest.json'])
   expect(readFileSync(join(outDir, 'index.html'), 'utf8')).toBe('html')
   const manifest = JSON.parse(readFileSync(join(outDir, 'oss-manifest.json'), 'utf8'))
   expect(manifest.files).toEqual([expect.objectContaining({ file: 'index.html', md5: 'fc35fdc70d5fc69d269883a822c7a53e' })])
   expect(ossMock.put.mock.calls[1]?.[2]).toMatchObject({ headers: { 'Cache-Control': 'no-cache, no-store, must-revalidate' } })
+})
+
+test.each([
+  { skip: '**/index.html', kept: ['app.js', 'app.js.map', 'private/data.json'] },
+  { skip: ['**/*.map', 'private/'], kept: ['app.js', 'index.html'] },
+  { skip: [], kept: ['app.js', 'app.js.map', 'index.html', 'private/data.json'] },
+])('applies explicit skip=$skip to OSS uploads and every manifest', async ({ skip, kept }) => {
+  const { outDir } = createUploadFixture({
+    'index.html': 'entry', 'app.js': 'code', 'app.js.map': 'map', 'private/data.json': '{}',
+  })
+  const manifests = ['one.json', 'two.json']
+  await deployOss({ ...deploymentOptions, outDir, manifest: manifests.map((fileName) => ({ fileName })), skip })
+  const keys = ossMock.put.mock.calls.map(([key]) => key)
+  expect(keys.slice(0, -2).sort()).toEqual(kept.map((file) => `assets/${file}`))
+  expect(keys.slice(-2)).toEqual(manifests.map((file) => `assets/${file}`))
+  for (const name of manifests) {
+    const { files } = JSON.parse(readFileSync(join(outDir, name), 'utf8'))
+    expect(files.map(({ file }: { file: string }) => file).sort()).toEqual(kept)
+  }
+})
+
+test('rejects an empty resource set when skip excludes everything in manifest mode', async () => {
+  const { outDir } = createUploadFixture({ 'index.html': 'entry' })
+  await expect(deployOss({ ...deploymentOptions, outDir, manifest: true, skip: '**/*' })).rejects.toThrow(/no files/)
+  expect(ossMock.put).not.toHaveBeenCalled()
+  expect(existsSync(join(outDir, 'oss-manifest.json'))).toBe(false)
+})
+
+test.each([
+  { entry: { html: 'index.html' }, skip: '**/index.html' },
+  { entry: { generateHtml: 'dp/index.html' }, skip: 'dp/' },
+  { entry: { generateHtml: 'dp/index.html' }, skip: 'dp/*.html' },
+])('rejects skipped manifest pages before writing or uploading ($skip)', async ({ entry, skip }) => {
+  const html = '<html><head></head></html>'
+  const { outDir } = createUploadFixture({ 'index.html': html, 'app.js': 'app' })
+  await expect(deployOss({
+    ...deploymentOptions, outDir, manifest: entry, alias: 'https://example.org', skip,
+  })).rejects.toThrow(/skip.*index.html/)
+  expect(ossMock.put).not.toHaveBeenCalled()
+  expect(readFileSync(join(outDir, 'index.html'), 'utf8')).toBe(html)
+  expect(existsSync(join(outDir, 'dp'))).toBe(false)
+})
+
+test('local Vite manifests respect skip and leave excluded files on disk', async () => {
+  const { outDir: root } = createUploadFixture({
+    'index.html': '<html><head></head></html>', 'public/source.map': 'map',
+  })
+  await build({ root, configFile: false, logLevel: 'silent', plugins: [
+    vitePluginDeployOss({ ...deploymentOptions, open: false, manifest: true, skip: '**/*.map' }),
+  ] })
+  const dist = join(root, 'dist')
+  expect(JSON.parse(readFileSync(join(dist, 'oss-manifest.json'), 'utf8')).files)
+    .toEqual([expect.objectContaining({ file: 'index.html' })])
+  expect(readFileSync(join(dist, 'source.map'), 'utf8')).toBe('map')
+  expect(ossMock.put).not.toHaveBeenCalled()
 })
 
 test.for(['file', 'parent'] as const)('rejects manifest symlink escape through %s without overwriting external content', async (kind, { skip }) => {
@@ -720,3 +766,72 @@ test.each([{ outDir: '' }, { outDir: '   ' }, { accessKeyId: '   ' }, { uploadDi
     expect(ossMock.put).not.toHaveBeenCalled()
   },
 )
+
+test('autoDelete preserves files reached through a linked directory outside outDir', async () => {
+  const { outDir } = createUploadFixture({ 'asset.js': 'asset' })
+  const { outDir: external } = createUploadFixture({ 'shared.js': 'shared' })
+  symlinkSync(external, join(outDir, 'linked'), 'junction')
+  vi.spyOn(console, 'warn').mockImplementation(() => {})
+  const result = await deployOss({ ...deploymentOptions, outDir, autoDelete: true })
+  expect(result.success).toBe(true)
+  expect(existsSync(join(outDir, 'asset.js'))).toBe(false)
+  expect(readFileSync(join(external, 'shared.js'), 'utf8')).toBe('shared')
+})
+
+test.each(['fileName', 'html'] as const)('never modifies a hard-linked manifest %s', async (field) => {
+  const { outDir } = createUploadFixture({ 'app.js': 'app' })
+  const original = '<html><head></head></html>'
+  const { outDir: external } = createUploadFixture({ 'original': original })
+  const name = field === 'html' ? 'index.html' : 'data.json'
+  linkSync(join(external, 'original'), join(outDir, name))
+  await expect(deployOss({
+    ...deploymentOptions, outDir, alias: 'https://example.org', manifest: { [field]: name },
+  })).rejects.toThrow(/hard link/)
+  expect(readFileSync(join(external, 'original'), 'utf8')).toBe(original)
+  expect(ossMock.put).not.toHaveBeenCalled()
+})
+
+test('rejects a directory used as a manifest before uploading resources', async () => {
+  const { outDir } = createUploadFixture({ 'data/app.js': 'app' })
+  await expect(deployOss({ ...deploymentOptions, outDir, manifest: { fileName: 'data' } })).rejects.toThrow(/manifest.fileName/)
+  expect(ossMock.put).not.toHaveBeenCalled()
+})
+
+test.skipIf(process.platform === 'win32')('rejects ambiguous backslashes in local file names before upload', async () => {
+  const { outDir } = createUploadFixture({ 'a/b.js': 'real', 'a\\b.js': 'other' })
+  await expect(deployOss({ ...deploymentOptions, outDir, autoDelete: true })).rejects.toThrow(/backslash/)
+  expect(ossMock.put).not.toHaveBeenCalled()
+  expect(readFileSync(join(outDir, 'a/b.js'), 'utf8')).toBe('real')
+})
+
+test('preserves a failed Thumbs.db upload during metadata cleanup', async () => {
+  const { outDir } = createUploadFixture({ 'sub/Thumbs.db': 'failed' })
+  ossMock.put.mockRejectedValue(new Error('failed'))
+  await deployOss({ ...deploymentOptions, outDir, failOnError: false, autoDelete: true })
+  expect(readFileSync(join(outDir, 'sub/Thumbs.db'), 'utf8')).toBe('failed')
+})
+
+test('rejects file and parent path conflicts before writing or uploading either manifest', async () => {
+  const { outDir } = createUploadFixture({ 'app.js': 'app' })
+  await expect(deployOss({
+    ...deploymentOptions, outDir, manifest: [{ fileName: 'meta' }, { fileName: 'meta/app.json' }],
+  })).rejects.toThrow(/collide/)
+  expect(existsSync(join(outDir, 'meta'))).toBe(false)
+  expect(ossMock.put).not.toHaveBeenCalled()
+})
+
+test('validates all mapped pages before modifying the first one', async () => {
+  const original = '<html><head></head></html>'
+  const { outDir } = createUploadFixture({ 'index.html': original, 'other.html': '<html></html>' })
+  await expect(deployOss({
+    ...deploymentOptions, outDir, alias: 'https://example.org',
+    manifest: [
+      { html: 'index.html' },
+      { fileName: 'generated.json', generateHtml: 'nested/index.html' },
+      { fileName: 'other.json', html: 'other.html' },
+    ],
+  })).rejects.toThrow(/missing a <head>/)
+  expect(readFileSync(join(outDir, 'index.html'), 'utf8')).toBe(original)
+  expect(existsSync(join(outDir, 'nested'))).toBe(false)
+  expect(ossMock.put).not.toHaveBeenCalled()
+})

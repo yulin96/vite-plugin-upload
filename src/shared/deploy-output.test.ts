@@ -1,3 +1,4 @@
+import fc from 'fast-check'
 import { resolve } from 'node:path'
 import { stripVTControlCharacters } from 'node:util'
 import { expect, test } from 'vitest'
@@ -35,4 +36,28 @@ test('renders compact modern deployment lines without zero-retry noise or wrappe
   expect(result).not.toContain('次重试')
   expect(result.split('\n')).toHaveLength(2)
   expect(result).toContain(`访问  ${url}`)
+})
+
+test('aligns mixed-width timing labels and truncates long debug details', () => {
+  const lines = stripVTControlCharacters(renderDebugPanel([
+    { label: 'FTP', durationMs: 42 },
+    { label: '上传', durationMs: 1000, detail: 'a'.repeat(120) + '.js' },
+  ])).split('\n')
+  expect(lines).toHaveLength(3)
+  expect(lines[0]).toBe('● 调试耗时')
+  expect(lines[1]).toBe('  FTP   42ms')
+  expect(lines[2]).toMatch(/^  上传  1\.00s · .*….*\.js$/)
+})
+
+test('prints complete manifest URLs on individual deployment summary lines', () => {
+  fc.assert(fc.property(
+    fc.array(fc.constantFrom('项目', 'path', 'x', 'a%20b'), { minLength: 1, maxLength: 50 }),
+    (segments) => {
+      const url = `https://cdn.example.com/${segments.join('/')}/oss-manifest.json`
+      const lines = stripVTControlCharacters(renderDeploymentResult(
+        [], { uploadedBytes: 0, retryCount: 0, failedCount: 0 }, 0, [{ label: '清单', value: url }],
+      )).split('\n')
+      expect(lines.slice(1)).toEqual([`    清单  ${url}`])
+    },
+  ))
 })

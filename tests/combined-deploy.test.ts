@@ -1,7 +1,7 @@
 import fc from 'fast-check'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import type { Plugin } from 'vite'
+import { build, type Plugin } from 'vite'
 import { beforeEach, expect, test, vi } from 'vitest'
 import { vitePluginUpload } from '../src/index'
 import { createUploadFixture, uploadPathFor } from './helpers/upload'
@@ -41,6 +41,7 @@ const configure = (plugins: Plugin[], outDir: string) => {
   for (const plugin of plugins) {
     hook(plugin.config).call({} as never, {}, { command: 'build', mode: 'production' })
     hook(plugin.configResolved).call({} as never, { root: outDir, build: { outDir: '.' } } as never)
+    hook(plugin.writeBundle).call({} as never, {} as never, {})
   }
 }
 
@@ -54,7 +55,8 @@ test('omitting open leaves both plugins inactive across output paths and FTP mod
         ftp: { uploadPath: `/site/${id}`, autoUpload },
         oss: { accessKeyId: '', accessKeySecret: '', bucket: '', region: '', uploadDir: '', manifest },
       })
-      configure(plugins, `absent-output-${id}`)
+      const { outDir } = createUploadFixture({ 'index.html': '<html><head></head></html>' })
+      configure(plugins, outDir)
       for (const plugin of plugins) await hook(plugin.closeBundle).call({} as never)
       expect(remote.put).not.toHaveBeenCalled()
       expect(remote.uploadFrom).not.toHaveBeenCalled()
@@ -137,4 +139,79 @@ test('clears pending OSS cleanup state after a failed FTP run so a later build c
   await expect(hook(plugins[0].closeBundle).call({} as never)).rejects.toThrow('Failed to upload')
   await hook(plugins[1].closeBundle).call({} as never)
   expect(existsSync(join(firstOut, 'a.js'))).toBe(true)
+})
+
+test.each(['memory', 'generateBundle', 'writeBundle'])('does not deploy stale files after %s builds', async (mode) => {
+  const { outDir: root } = createUploadFixture({ 'index.html': '<html><head></head></html>', 'dist/stale.js': 'old' })
+  const plugins = createPlugins()
+  const failure = () => { throw new Error('output failed') }
+  const output: Plugin = {
+    name: 'test-output',
+    generateBundle: mode === 'generateBundle' ? failure : undefined,
+    writeBundle: mode === 'writeBundle' ? failure : undefined,
+  }
+  const run = build({
+    root, configFile: false, logLevel: 'silent',
+    build: { write: mode !== 'memory', emptyOutDir: false },
+    plugins: [output, ...plugins],
+  })
+  if (mode === 'memory') await run
+  else await expect(run).rejects.toThrow('output failed')
+  expect(remote.put).not.toHaveBeenCalled()
+  expect(remote.uploadFrom).not.toHaveBeenCalled()
+  expect(readFileSync(join(root, 'dist/stale.js'), 'utf8')).toBe('old')
+})
+
+test('a reused plugin deploys only the build that writes output', async () => {
+  const { outDir: root } = createUploadFixture({ 'index.html': '<html><head></head></html>' })
+  const plugins = createPlugins()
+  for (const write of [true, false]) {
+    await build({ root, configFile: false, logLevel: 'silent', build: { write }, plugins: [
+      { name: 'test-asset', generateBundle() { this.emitFile({ type: 'asset', fileName: 'a.js', source: 'asset' }) } },
+      ...plugins,
+    ] })
+    expect(remote.put).toHaveBeenCalledTimes(1)
+    expect(remote.uploadFrom).toHaveBeenCalledTimes(2)
+  }
+})
+
+test('uses the actual Vite output directory instead of uploading and deleting stale dist files', async () => {
+  const { outDir: root } = createUploadFixture({ 'index.html': '<html><head></head></html>', 'dist/stale.js': 'old' })
+  const dir = join(root, 'custom')
+  await build({
+    root, configFile: false, logLevel: 'silent', build: { rollupOptions: { output: { dir } } },
+    plugins: [
+      { name: 'test-asset', generateBundle() { this.emitFile({ type: 'asset', fileName: 'current.js', source: 'new' }) } },
+      ...createPlugins(),
+    ],
+  })
+  expect(remote.put.mock.calls.map(([key]) => key)).toEqual(['assets/current.js'])
+  expect(remote.uploadFrom.mock.calls.map(([, name]) => name)).toEqual(['current.js', 'index.html'])
+  expect(readFileSync(join(root, 'dist/stale.js'), 'utf8')).toBe('old')
+  expect(existsSync(join(dir, 'current.js'))).toBe(false)
+})
+
+test('a failed second output prevents deployment of the first output', async () => {
+  const { outDir: root } = createUploadFixture({ 'index.html': '<html><head></head></html>', 'dist/stale.js': 'old' })
+  let outputs = 0
+  const run = build({
+    root, configFile: false, logLevel: 'silent', build: { emptyOutDir: false, rollupOptions: { output: [{}, {}] } },
+    plugins: [
+      { name: 'test-asset', generateBundle() { if (++outputs === 2) throw new Error('second output failed') } },
+      ...createPlugins(),
+    ],
+  })
+  await expect(run).rejects.toThrow('second output failed')
+  expect(remote.put).not.toHaveBeenCalled()
+  expect(remote.uploadFrom).not.toHaveBeenCalled()
+})
+
+test('does not guess a deployment target when several outputs bypass build.outDir', async () => {
+  const { outDir: root } = createUploadFixture({ 'index.html': '<html><head></head></html>', 'dist/stale.js': 'old' })
+  const output = ['one', 'two'].map((name) => ({ dir: join(root, name) }))
+  await expect(build({
+    root, configFile: false, logLevel: 'silent', build: { rollupOptions: { output } }, plugins: createPlugins(),
+  })).rejects.toThrow(/multiple output directories/)
+  expect(remote.put).not.toHaveBeenCalled()
+  expect(remote.uploadFrom).not.toHaveBeenCalled()
 })

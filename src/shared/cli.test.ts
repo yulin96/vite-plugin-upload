@@ -28,3 +28,9 @@ test('supports --flag=value including hyphenated values and rejects values on bo
   expect(() => parseDeployArgs(['--password='], rules)).toThrow('--password requires a value')
   expect(() => parseDeployArgs(['--debug=true'], rules)).toThrow('--debug does not take a value')
 })
+
+test('distinguishes a bare manifest flag from an explicitly empty filename', () => {
+  const rules = { '--manifest': 'filename' } as const
+  expect(parseDeployArgs(['--manifest'], rules).option).toEqual({ manifest: true })
+  expect(() => parseDeployArgs(['--manifest='], rules)).toThrow('--manifest requires a value')
+})

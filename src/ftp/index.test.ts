@@ -17,6 +17,7 @@ test('deploys the resolved output directory once at closeBundle', async () => {
   const plugin = vitePluginDeployFtp({ ...options, open: true })
   hook(plugin.config).call({} as never, { base: '/' }, { command: 'build', mode: 'production' })
   hook(plugin.configResolved).call({} as never, { root: '/project', build: { outDir: 'output' } } as never)
+  hook(plugin.writeBundle).call({} as never, {} as never, {})
   await hook(plugin.closeBundle).call({} as never)
   expect(deployFtp).toHaveBeenCalledTimes(1)
   expect(deployFtp).toHaveBeenCalledWith(expect.objectContaining({ outDir: resolve('/project', 'output').replaceAll('\\', '/'), open: true }))
@@ -31,6 +32,7 @@ test.each(['closed', 'build failed', 'config missing', 'resolved config missing'
     if (state !== 'resolved config missing') {
       hook(plugin.configResolved).call({} as never, { root: '/project', build: { outDir: 'output' } } as never)
     }
+    hook(plugin.writeBundle).call({} as never, {} as never, {})
     if (state === 'build failed') hook(plugin.buildEnd).call({} as never, new Error('build failed'))
     await hook(plugin.closeBundle).call({} as never)
     expect(deployFtp).not.toHaveBeenCalled()
@@ -43,6 +45,7 @@ test('keeps the plugin closed by default without changing config', async () => {
   expect(hook(plugin.config).call({} as never, config, { command: 'build', mode: 'production' })).toBeUndefined()
   expect(config.base).toBe('/')
   hook(plugin.configResolved).call({} as never, { root: '/project', build: { outDir: 'output' } } as never)
+  hook(plugin.writeBundle).call({} as never, {} as never, {})
   await hook(plugin.closeBundle).call({} as never)
   expect(deployFtp).not.toHaveBeenCalled()
 })
@@ -56,6 +59,7 @@ test('recovers the same plugin instance after a failed build', async () => {
   expect(deployFtp).not.toHaveBeenCalled()
   if (plugin.buildStart) hook(plugin.buildStart).call({} as never, {} as never)
   hook(plugin.buildEnd).call({} as never)
+  hook(plugin.writeBundle).call({} as never, {} as never, {})
   await hook(plugin.closeBundle).call({} as never)
   expect(deployFtp).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ outDir: resolve('/project', 'dist').replaceAll('\\', '/') }))
 })

@@ -28,7 +28,7 @@ const connectWithRetry = async (client: Client, cfg: FtpConnectConfig, maxRetrie
       try { client.close() } catch {}
       if (!silent) console.log(chalk.yellow(`⚠ 连接失败，${waitMs}ms 后重试 (${attempt}/${maxRetries})`))
     })
-  } catch (cause) { throw new Error(`❌ FTP 连接失败，已重试 ${maxRetries} 次: ${toError(cause).message}`, { cause }) }
+  } catch (cause) { throw new Error(`❌ FTP 连接失败，已尝试 ${maxRetries} 次: ${toError(cause).message}`, { cause }) }
 }
 
 export const deployFtp = async (option: DeployFtpOption): Promise<DeployFtpResult> => {
@@ -46,7 +46,8 @@ export const deployFtp = async (option: DeployFtpOption): Promise<DeployFtpResul
   const defaultFtp = isMulti ? safe.defaultFtp : undefined
   const uploadPaths = Array.isArray(uploadPath) ? uploadPath : [uploadPath]
   const validConfigs = ftpConfigs.filter(isValidFtp)
-  const defaultConfig = defaultFtp ? ftpConfigs.find((f) => f.name === defaultFtp) : undefined
+  const defaults = defaultFtp ? ftpConfigs.filter((f) => f.name === defaultFtp) : []
+  const defaultConfig = defaults[0]
   const validDefault = defaultConfig && isValidFtp(defaultConfig) ? defaultConfig : undefined
 
   const errors: string[] = []
@@ -63,6 +64,7 @@ export const deployFtp = async (option: DeployFtpOption): Promise<DeployFtpResul
   }
   if (isMulti) {
     if (!ftpConfigs.length) errors.push('ftps is required and must not be empty')
+    if (defaults.length > 1) errors.push(`defaultFtp "${defaultFtp}" matches multiple servers`)
     if (defaultFtp && !defaultConfig) errors.push(`defaultFtp "${defaultFtp}" does not match any ftp.name`)
     if (autoUpload && validConfigs.length > 1 && !defaultFtp) errors.push('autoUpload with multiple FTP servers requires defaultFtp')
     if (autoUpload && defaultFtp && !validDefault) errors.push('autoUpload requires a valid defaultFtp')
@@ -167,6 +169,7 @@ export const deployFtp = async (option: DeployFtpOption): Promise<DeployFtpResul
     return { results: batch.results, debugEntries }
   }
 
+  const pageMapping = new Map<string, boolean>()
   const deployTarget = async (cfg: ValidFtpConfig, targetDir: string): Promise<DeployTargetResult> => {
     const { host, port = 21, user, password, alias = '', name, secure, secureOptions } = cfg
     const normalizedAlias = alias ? normalizeUrlLikeBase(alias) : ''
@@ -204,7 +207,7 @@ export const deployFtp = async (option: DeployFtpOption): Promise<DeployFtpResul
       const { results, debugEntries: uploadDebug } = await uploadFiles(connectConfig, targetDir, preflightClient)
       if (debug) debugEntries.push(...uploadDebug)
       const totals = uploadTotals(results)
-      const pageUrls = await resolveFtpPageUrls(normalizedAlias, targetDir, results)
+      const pageUrls = await resolveFtpPageUrls(normalizedAlias, targetDir, results, pageMapping)
       finishDeployDisplay(results, totals, startTime, {
         showUploadedFiles, debug, debugEntries,
         extraRows: pageUrls.map((url) => ({ label: '访问', value: chalk.cyan(url) })),

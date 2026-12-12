@@ -40,7 +40,11 @@ export class TerminalReporter {
   }
 
   update(text: string): void { if (this.interactive) this.live(text) }
-  clear(): void { if (this.interactive) this.live.clear() }
+  clear(): void {
+    if (!this.interactive) return
+    this.live.clear()
+    this.live.done()
+  }
   progress(snapshot: UploadProgressSnapshot): void { this.update(renderUploadProgress(snapshot, this.stdout.columns || 100)) }
 
   spinner(initialText: string): TerminalSpinner | null {

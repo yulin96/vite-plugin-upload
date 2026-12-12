@@ -20,7 +20,7 @@ runDeployCli<DeployFtpOption>({
     '--defaultFtp': { rule: 'text', arg: '<name>', desc: 'Default FTP config name' },
     '--secure': { rule: { key: 'secure', value: true }, desc: 'Enable FTPS' },
     '--concurrency': { rule: 'number', arg: '<number>', desc: 'Upload concurrency' },
-    '--maxRetries': { rule: 'number', arg: '<number>', desc: 'Retry times' },
+    '--maxRetries': { rule: 'number', arg: '<number>', desc: 'Maximum attempts, default 3' },
     '--retryDelay': { rule: 'number', arg: '<number>', desc: 'Retry delay in ms' },
     '--auto-upload': { rule: { key: 'autoUpload', value: true }, desc: 'Skip upload confirmation' },
     '--single-back': { rule: { key: 'singleBack', value: true }, desc: 'Enable single-file backup' },

@@ -7,7 +7,7 @@ export const deployFtp = async (option: DeployFtpOption): Promise<DeployFtpResul
 export const defineDeployConfig = (option: DeployFtpOption): DeployFtpOption => option
 export type {
   BackupSummary, BaseOption, DeployFtpOption, DeployFtpResult, DeployTargetResult, FtpConfig, FtpConnectConfig,
-  TempDir, UploadResult, UploadTask, UploadTaskGroup, ValidFtpConfig, vitePluginDeployFtpOption,
+  TempDir, UploadResult, ValidFtpConfig, vitePluginDeployFtpOption,
 } from './types'
 
 export default function vitePluginDeployFtp(

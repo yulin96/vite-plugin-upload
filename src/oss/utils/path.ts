@@ -47,6 +47,12 @@ export const resolveManifests = (manifest: ManifestConfig) => {
   for (const { entry } of manifests) {
     if (entry && files.has(pathKey(entry.path))) throw new Error(`Manifest and HTML file paths collide: ${entry.path}`)
   }
+  for (const path of [...files, ...pages]) {
+    for (let i = path.indexOf('/'); i !== -1; i = path.indexOf('/', i + 1)) {
+      const parent = path.slice(0, i)
+      if (files.has(parent) || pages.has(parent)) throw new Error(`Manifest output paths collide: ${parent} and ${path}`)
+    }
+  }
   return manifests
 }
 

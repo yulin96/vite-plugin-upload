@@ -1,10 +1,13 @@
 import chalk from 'chalk'
+import cliTruncate from 'cli-truncate'
+import stringWidth from 'string-width'
 import { stat } from 'node:fs/promises'
 import { isAbsolute, relative } from 'node:path'
 import { mapWithConcurrency } from './concurrency'
 import { normalizeSlash, toError } from './path'
-import { formatBytes, formatDuration, getLogSymbol, getPanelDot, renderInlineStats, renderPanel, type TerminalRow } from './terminal'
+import { formatBytes, formatDuration, getLogSymbol, renderInlineStats } from './terminal'
 
+export interface TerminalRow { label: string; value: string }
 export interface DebugTimingEntry { label: string; durationMs: number; detail?: string; group?: string }
 export interface CommonDeployOption { open?: boolean; debug?: boolean; fancy?: boolean; showUploadedFiles?: boolean; failOnError?: boolean; concurrency?: number }
 export interface UploadResult { success: boolean; file: string; relativeFilePath: string; name: string; size: number; retries: number; error?: Error }
@@ -81,15 +84,22 @@ export const renderDebugPanel = (entries: DebugTimingEntry[]): string => {
     if (e.group && prev?.group === e.group) prev.durationMs += e.durationMs
     else compact.push({ ...e, label: e.group || e.label })
   }
-  return renderPanel(`${getPanelDot('muted')} 调试耗时`, compact.map((e) => ({
-    label: `${e.label}:`, value: chalk.cyan(e.detail ? `${fmtMs(e.durationMs)} · ${e.detail}` : fmtMs(e.durationMs)),
-  })), 'muted')
+  const width = Math.max(20, Math.min(84, (process.stdout.columns || 100) - 2))
+  const labelWidth = compact.reduce((max, e) => Math.max(max, stringWidth(e.label)), 0)
+  const available = Math.max(8, width - labelWidth - 4)
+  const lines = [chalk.gray.bold('● 调试耗时')]
+  for (const { label, durationMs, detail } of compact) {
+    const prefix = `  ${label}${' '.repeat(labelWidth - stringWidth(label))}  `
+    const value = detail ? `${fmtMs(durationMs)} · ${detail}` : fmtMs(durationMs)
+    lines.push(chalk.gray(prefix) + chalk.cyan(cliTruncate(value, available, { position: 'middle' })))
+  }
+  return lines.join('\n')
 }
 
 export const printUploadedFiles = (results: UploadResult[]) => {
   const uploaded = results.filter((r) => r.success)
   if (!uploaded.length) return
-  console.log(`${getPanelDot('success')} ${chalk.green.bold('上传成功文件')}`)
+  console.log(`${chalk.green('●')} ${chalk.green.bold('上传成功文件')}`)
   for (const r of uploaded) {
     console.log(`  ${chalk.green('•')} ${chalk.cyan(r.relativeFilePath)} ${chalk.gray(`· ${formatBytes(r.size)}`)} ${chalk.gray('->')} ${chalk.yellow(r.name)}`)
   }

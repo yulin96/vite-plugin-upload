@@ -118,6 +118,7 @@ test('deploys the resolved output directory once at closeBundle', async () => {
   const plugin = vitePluginDeployOss({ ...options, open: true })
   hook(plugin.config).call({} as never, { base: '/' }, { command: 'build', mode: 'production' })
   hook(plugin.configResolved).call({} as never, { root: '/project', build: { outDir: 'output' } } as never)
+  hook(plugin.writeBundle).call({} as never, {} as never, {})
   await hook(plugin.closeBundle).call({} as never)
   expect(deployOss).toHaveBeenCalledTimes(1)
   expect(deployOss).toHaveBeenCalledWith(expect.objectContaining({ outDir: resolve('/project', 'output').replaceAll('\\', '/'), open: true }))
@@ -132,6 +133,7 @@ test.each(['closed', 'build failed', 'config missing', 'resolved config missing'
     if (state !== 'resolved config missing') {
       hook(plugin.configResolved).call({} as never, { root: '/project', build: { outDir: 'output' } } as never)
     }
+    hook(plugin.writeBundle).call({} as never, {} as never, {})
     if (state === 'build failed') hook(plugin.buildEnd).call({} as never, new Error('build failed'))
     await hook(plugin.closeBundle).call({} as never)
     expect(deployOss).not.toHaveBeenCalled()
@@ -144,6 +146,7 @@ test('keeps the plugin closed by default without changing config', async () => {
   expect(hook(plugin.config).call({} as never, config, { command: 'build', mode: 'production' })).toBeUndefined()
   expect(config.base).toBe('/')
   hook(plugin.configResolved).call({} as never, { root: '/project', build: { outDir: 'output' } } as never)
+  hook(plugin.writeBundle).call({} as never, {} as never, {})
   await hook(plugin.closeBundle).call({} as never)
   expect(deployOss).not.toHaveBeenCalled()
 })
@@ -157,6 +160,7 @@ test('recovers uploading and HTML injection after a failed build', async () => {
   expect(deployOss).not.toHaveBeenCalled()
   if (plugin.buildStart) hook(plugin.buildStart).call({} as never, {} as never)
   hook(plugin.buildEnd).call({} as never)
+  hook(plugin.writeBundle).call({} as never, {} as never, {})
   const transform = typeof plugin.transformIndexHtml === 'object' ? plugin.transformIndexHtml.handler : null
   expect(transform?.call({} as never, '<html><head></head></html>', {} as never)).toContain(
     'content="https://cdn.example.com/assets/oss-manifest.json"',
@@ -173,4 +177,16 @@ test('ignores HTML comments and custom head-like tags when injecting manifest me
   const result = transform.call({} as never, html, {} as never) as string
   expect(result).toContain('<!-- <head> --><head-custom></head-custom><head>\n  <meta name="vite-plugin-upload-manifest"')
   expect(result.match(/vite-plugin-upload-manifest/g)).toHaveLength(1)
+})
+
+test('leaves meta markup inside scripts and quoted attribute values intact', () => {
+  const plugin = vitePluginDeployOss({ ...options, open: true, manifest: true })
+  hook(plugin.config).call({} as never, {}, { command: 'build', mode: 'production' })
+  const script = `<script>const example = '<meta name="vite-plugin-upload-manifest">';</script>`
+  const description = `<meta name="description" content='sample name="vite-plugin-upload-manifest"'>`
+  const html = `<head>${script}${description}</head>`
+  const result = hook(plugin.transformIndexHtml).call({} as never, html, {} as never)
+  expect(result).toContain(script)
+  expect(result).toContain(description)
+  expect(result).toContain('content="https://cdn.example.com/assets/oss-manifest.json"')
 })

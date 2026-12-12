@@ -1,13 +1,12 @@
 import oss from 'ali-oss'
 import chalk from 'chalk'
-import { unlink } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import {
-  finishDeployDisplay, logDeployError, prepareLocalFiles, printUploadedFiles, renderDeploymentStart, timed, uploadTotals, type DebugTimingEntry,
+  finishDeployDisplay, logDeployError, prepareLocalFiles, printUploadedFiles, renderDeploymentStart, timed, uploadTotals, type DebugTimingEntry, type TerminalRow,
 } from '../shared/deploy-output'
-import { removeEmptyDirectories, resolveOutDirFile } from '../shared/fs'
+import { cleanupUploadedFiles, resolveOutDirFile } from '../shared/fs'
 import { toError } from '../shared/path'
-import { getLogSymbol, type TerminalRow } from '../shared/terminal'
+import { getLogSymbol } from '../shared/terminal'
 import { TerminalReporter } from '../shared/terminal-reporter'
 import { runUploadWithRetry, uploadBatch } from '../shared/upload-batch'
 import { isHtmlFile } from '../shared/upload-queue'
@@ -18,7 +17,7 @@ import { normalizeObjectKey, normalizeOssUrlBase, normalizePathSegments, normali
 export const deployOss = async (option: DeployOssOption): Promise<DeployOssResult> => {
   const raw = option || ({} as DeployOssOption)
   const {
-    accessKeyId, accessKeySecret, region, bucket, configBase, uploadDir, alias, skip = '**/index.html',
+    accessKeyId, accessKeySecret, region, bucket, configBase, uploadDir, alias, skip,
     overwrite = true, secure = true, autoDelete = false, open = true, debug = false, fancy = true,
     showUploadedFiles = false, noCache = false, failOnError = true, concurrency = 5, retryTimes = 3,
     multipartThreshold = 10 * 1024 * 1024, partSize = 1024 * 1024,
@@ -45,7 +44,6 @@ export const deployOss = async (option: DeployOssOption): Promise<DeployOssResul
   const normalizedUploadDir = normalizePathSegments(uploadDir)
   const normalizedAlias = alias ? normalizeOssUrlBase(alias).join('') : undefined
   const effectiveAutoDelete = manifests.length ? false : autoDelete
-  const effectiveSkip = manifests.length ? [] : Array.isArray(skip) ? skip : [skip]
   const reporter = new TerminalReporter({ fancy })
   const startTime = Date.now()
   const debugEntries: DebugTimingEntry[] = []
@@ -54,7 +52,7 @@ export const deployOss = async (option: DeployOssOption): Promise<DeployOssResul
   let files: string[]
   try {
     files = await timed(debugEntries, '扫描本地文件', () =>
-      prepareManifestResources(resolvedOutDir, manifests, effectiveSkip, publicUrl),
+      prepareManifestResources(resolvedOutDir, manifests, skip, publicUrl),
     { group: '前置操作', detail: (list) => `${list.length} 个文件` })
   } catch (error) {
     const err = toError(error)
@@ -91,11 +89,6 @@ export const deployOss = async (option: DeployOssOption): Promise<DeployOssResul
         if (err?.name === 'abort' || err?.code === 'NoSuchUpload') checkpoint = undefined
         if (!silentLogs) console.log(`${getLogSymbol('warning')} ${task.relativeFilePath}  正在重试 (${attempt}/${retryTimes})`)
       },
-      onSuccess: async () => {
-        if (effectiveAutoDelete) {
-          try { await unlink(task.filePath) } catch { console.warn(`${getLogSymbol('warning')} 删除本地文件失败: ${task.relativeFilePath}`) }
-        }
-      },
       onFail: (err) => { if (!silentLogs) console.log(`${getLogSymbol('danger')} ${task.relativeFilePath}  ${err.message}`) },
     })
   }
@@ -115,24 +108,26 @@ export const deployOss = async (option: DeployOssOption): Promise<DeployOssResul
 
     const { results } = batch
     completedResults = results
-    const failedFiles = results.filter((r) => !r.success).length
+    if (effectiveAutoDelete) {
+      await timed(debugEntries, '清理本地文件', () => cleanupUploadedFiles(resolvedOutDir, results))
+    }
+    const failedFiles = results.reduce((count, r) => count + Number(!r.success), 0)
     if (failedFiles && failOnError) {
       if (showUploadedFiles) printUploadedFiles(results)
       throw new Error(`Failed to upload ${failedFiles} of ${results.length} files`)
     }
 
-    const finalResults = [...results]
+    const resourceCount = results.length
     if (manifests.length && !failedFiles) {
       const contents = await timed(debugEntries, '计算清单校验值', () =>
         createManifestContents(results, concurrency, configBase, normalizedAlias), { group: '清单处理' })
-      completedResults = finalResults
       for (const { fileName, run } of manifests) {
         const deployed = await deployOssManifest({
           payload: { ...contents, run }, fileName,
           uploadDir: normalizedUploadDir, configBase, alias: normalizedAlias, outDir: resolvedOutDir,
           upload: (task) => uploadOne(task, false),
         })
-        finalResults.push(deployed.result)
+        results.push(deployed.result)
         if (debug) debugEntries.push(...deployed.debugEntries)
         if (!deployed.result.success) throw deployed.result.error || new Error(`Failed to upload manifest: ${fileName}`)
         const manifestUrl = configBase?.trim() || normalizedAlias?.trim()
@@ -145,20 +140,15 @@ export const deployOss = async (option: DeployOssOption): Promise<DeployOssResul
       console.warn(`${getLogSymbol('warning')} 有文件上传失败，已跳过清单文件`)
     }
 
-    const totals = uploadTotals(finalResults)
-    if (effectiveAutoDelete) {
-      try { await timed(debugEntries, '清理空目录', () => removeEmptyDirectories(resolvedOutDir)) }
-      catch (error) { console.warn(`${getLogSymbol('warning')} 清理空目录失败: ${error}`) }
-    }
-
-    const durationSeconds = finishDeployDisplay(finalResults, totals, startTime, {
+    const totals = uploadTotals(results)
+    const durationSeconds = finishDeployDisplay(results, totals, startTime, {
       showUploadedFiles, debug, debugEntries,
       extraRows: manifestRows,
-      successText: manifestUrls.length ? `${results.length} 个产物 + ${manifestUrls.length} 个清单` : undefined,
+      successText: manifestUrls.length ? `${resourceCount} 个产物 + ${manifestUrls.length} 个清单` : undefined,
     })
     if (!showUploadedFiles) console.log()
     return {
-      success: totals.failedCount === 0, results: finalResults, outDir: resolvedOutDir,
+      success: totals.failedCount === 0, results, outDir: resolvedOutDir,
       durationSeconds, uploadedBytes: totals.uploadedBytes, retryCount: totals.retryCount,
       manifestUrl: manifestUrls[0], ...(manifestUrls.length ? { manifestUrls } : {}),
     }

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import fs, { createReadStream } from 'node:fs'
-import { readdir, readFile, rm, stat, unlink } from 'node:fs/promises'
+import { readdir, readFile, rmdir, stat, unlink } from 'node:fs/promises'
 import { isAbsolute, posix, relative, resolve, sep } from 'node:path'
 import { mapWithConcurrency } from './concurrency'
 import { normalizeSlash } from './path'
@@ -18,35 +18,39 @@ export const resolveOutDirFile = (outDir: string, relativeFilePath: string): str
   return normalizeSlash(resolved)
 }
 
+export const createIgnoreMatcher = (ignore: string[]) => {
+  const patterns = ignore.map((p) => normalizeSlash(p.trim()).replace(/^\.\//, '').replace(/\/+$/, '')).filter(Boolean)
+  return (rel: string, isDir: boolean) =>
+    patterns.some((p) => posix.matchesGlob(rel, p) || (isDir && posix.matchesGlob(`${rel}/`, p)))
+}
+
 export const walkDirectory = (
   rootDir: string,
-  options: { includeDotFiles?: boolean; ignore?: string[]; excludeFiles?: ReadonlySet<string>; keepBrokenSymlinks?: boolean } = {},
+  options: { includeDotFiles?: boolean; isIgnored?: ReturnType<typeof createIgnoreMatcher>; excludeFiles?: ReadonlySet<string>; keepBrokenSymlinks?: boolean } = {},
 ): string[] => {
-  const { includeDotFiles = true, ignore = [], excludeFiles, keepBrokenSymlinks = false } = options
-  const patterns = ignore.map((p) => normalizeSlash(p.trim()).replace(/^\.\//, '').replace(/\/+$/, '')).filter(Boolean)
-  const isIgnored = (rel: string, isDir: boolean) =>
-    patterns.some((p) => posix.matchesGlob(rel, p) || (isDir && posix.matchesGlob(`${rel}/`, p)))
+  const { includeDotFiles = true, isIgnored, excludeFiles, keepBrokenSymlinks = false } = options
   const visited = new Set<string>()
   try { visited.add(fs.realpathSync(rootDir)) } catch {}
   const files: string[] = []
-  const addFile = (rel: string) => { if (!excludeFiles?.has(rel) && !isIgnored(rel, false)) files.push(rel) }
+  const addFile = (rel: string) => { if (!excludeFiles?.has(rel) && !isIgnored?.(rel, false)) files.push(rel) }
 
   const walk = (dirPath: string, relDir: string) => {
     for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
       if (!includeDotFiles && entry.name.startsWith('.')) continue
+      if (entry.name.includes('\\')) throw new Error(`Unsupported backslash in file name: ${entry.name}`)
       const fullPath = `${dirPath}/${entry.name}`, relPath = relDir ? `${relDir}/${entry.name}` : entry.name
-      let isDir = entry.isDirectory()
+      let info: fs.Dirent | fs.Stats = entry
       if (entry.isSymbolicLink()) {
-        try { isDir = fs.statSync(fullPath).isDirectory() }
+        try { info = fs.statSync(fullPath) }
         catch { if (keepBrokenSymlinks) addFile(relPath); continue }
-        if (isDir) {
+        if (info.isDirectory()) {
           const real = fs.realpathSync(fullPath)
           if (visited.has(real)) continue
           visited.add(real)
         }
       }
-      if (isDir) { if (!isIgnored(relPath, true)) walk(fullPath, relPath) }
-      else addFile(relPath)
+      if (info.isDirectory()) { if (!isIgnored?.(relPath, true)) walk(fullPath, relPath) }
+      else if (info.isFile()) addFile(relPath)
     }
   }
   walk(normalizeSlash(rootDir), '')
@@ -64,7 +68,7 @@ export const scanOutputDirectory = (
   if (!stats.isDirectory()) throw new Error(`${label} outDir is not a directory: ${outDir}`)
   let files: string[]
   try { files = walkDirectory(outDir, options) }
-  catch (cause) { throw new Error(`Failed to scan ${label} outDir: ${outDir}`, { cause }) }
+  catch (cause) { throw new Error(`Failed to scan ${label} outDir: ${outDir} (${cause})`, { cause }) }
   if (!files.length) throw new Error(`${label} outDir contains no files to upload: ${outDir}`)
   return files
 }
@@ -79,34 +83,37 @@ export const getFileMd5 = async (filePath: string, size?: number): Promise<strin
   })
 }
 
-export const removeEmptyDirectories = async (rootDir: string): Promise<string[]> => {
-  const deleted: string[] = []
-  const visit = async (dirPath: string, isRoot = false): Promise<boolean> => {
-    let keep = false
-    const removed = await Promise.all(
-      (await readdir(dirPath, { withFileTypes: true })).map(async (e) => {
-        if (e.isDirectory()) return visit(resolve(dirPath, e.name))
-        if (!METADATA_FILES.has(e.name.toLowerCase())) keep = true
-        return true
-      }),
-    )
-    if (keep || isRoot || removed.some((r) => !r)) return false
-    await rm(dirPath, { recursive: true, force: true })
-    deleted.push(dirPath)
-    return true
-  }
-  await visit(resolve(rootDir), true)
-  return deleted
-}
-
 export const cleanupUploadedFiles = async (
   outDir: string,
-  results: Array<{ success: boolean; file: string; relativeFilePath: string }>,
+  results: Array<{ success: boolean; relativeFilePath: string }>,
 ): Promise<void> => {
-  await mapWithConcurrency(results.filter((r) => r.success), 16, async (r) => {
-    try { await unlink(r.file) }
-    catch { console.warn(`${getLogSymbol('warning')} 删除本地文件失败: ${r.relativeFilePath}`) }
-  })
-  try { await removeEmptyDirectories(outDir) }
+  const uploaded = new Map(results.map((r) => [r.relativeFilePath, r.success]))
+
+  // Only descend through real directories, even when uploads followed a symlink.
+  const visit = async (dir: string, prefix: string): Promise<boolean> => {
+    const entries = await readdir(dir, { withFileTypes: true })
+    const metadata: string[] = []
+    let keep = !prefix
+    await mapWithConcurrency(entries, 16, async (entry) => {
+      const path = resolve(dir, entry.name)
+      const rel = prefix + entry.name
+      if (entry.isDirectory()) {
+        if (!await visit(path, rel + '/')) keep = true
+      } else if (uploaded.get(rel)) {
+        try { await unlink(path) }
+        catch {
+          keep = true
+          console.warn(`${getLogSymbol('warning')} 删除本地文件失败: ${rel}`)
+        }
+      } else if (!uploaded.has(rel) && entry.isFile() && METADATA_FILES.has(entry.name.toLowerCase())) {
+        metadata.push(path)
+      } else keep = true
+    })
+    if (keep) return false
+    for (const file of metadata) await unlink(file)
+    await rmdir(dir)
+    return true
+  }
+  try { await visit(outDir, '') }
   catch (error) { console.warn(`${getLogSymbol('warning')} 清理空目录失败: ${error}`) }
 }

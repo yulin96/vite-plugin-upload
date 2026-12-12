@@ -5,7 +5,7 @@ import logging
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Event, Thread
 
 from pyftpdlib.authorizers import DummyAuthorizer
 from pyftpdlib.handlers import FTPHandler
@@ -60,7 +60,13 @@ def main():
         authorizer.add_user("bench", "bench", str(home), perm="elw")
         handler = type("BenchHandler", (FTPHandler,), {"authorizer": authorizer})
         server = FTPServer(("127.0.0.1", 0), handler)
-        thread = Thread(target=server.serve_forever, kwargs={"handle_exit": False}, daemon=True)
+        stop = Event()
+
+        def serve():
+            while not stop.is_set():
+                server.serve_forever(timeout=0.1, blocking=False, handle_exit=False)
+
+        thread = Thread(target=serve, daemon=True)
         thread.start()
         try:
             count = 0
@@ -77,8 +83,9 @@ def main():
                 assert (site / "payload.css").read_text(encoding="utf-8") == payload
                 print(f"{count} existing files, baseline then updated times (ms): {result}", flush=True)
         finally:
+            stop.set()
+            thread.join()
             server.close_all()
-            thread.join(timeout=5)
 
 
 if __name__ == "__main__":

@@ -287,3 +287,30 @@ test('defaults FTP concurrency to 4 when omitted', async () => {
   expect(ftpMock.access).toHaveBeenCalledTimes(4)
   expect(ftpMock.close).toHaveBeenCalledTimes(4)
 })
+
+test('reads successful HTML pages once across targets and recognizes varied meta attributes', async () => {
+  const { outDir } = createUploadFixture({
+    'index.html': "<META content='manifest.json' NAME = 'vite-plugin-upload-manifest'>",
+    'other.html': '<!-- <meta name="vite-plugin-upload-manifest"> -->',
+  })
+  const read = vi.spyOn(fs.promises, 'readFile')
+  await deployFtp({ ...deploymentOptions, outDir, alias: 'https://example.org', uploadPath: ['/one', '/two'] })
+  const rows = stripVTControlCharacters(vi.mocked(console.log).mock.calls.flat().join('\n'))
+    .split('\n').map((line) => line.trim()).filter((line) => line.startsWith('访问  '))
+  expect(rows).toEqual(['访问  https://example.org/one/', '访问  https://example.org/two/'])
+  expect(read.mock.calls.filter(([file]) => String(file).startsWith(outDir))).toHaveLength(2)
+})
+
+test('a failed mapped page does not hide another successfully uploaded page', async () => {
+  const { outDir } = createUploadFixture({ 'index.html': '<meta name="vite-plugin-upload-manifest">', 'other.html': 'ok' })
+  ftpMock.uploadFrom.mockRejectedValueOnce(new Error('failed'))
+  await deployFtp({ ...deploymentOptions, outDir, alias: 'https://example.org', failOnError: false })
+  expect(vi.mocked(console.log).mock.calls.flat().join('\n')).toContain('https://example.org/assets/other.html')
+})
+
+test('rejects an ambiguous default server before opening a connection', async () => {
+  const { outDir } = createUploadFixture({ 'a.js': 'a' })
+  const ftps = ['one', 'two'].map((host) => ({ name: 'prod', host, user: 'user', password: 'password' }))
+  await expect(deployFtp({ ...deploymentOptions, outDir, ftps, defaultFtp: 'prod' })).rejects.toThrow(/defaultFtp/)
+  expect(ftpMock.access).not.toHaveBeenCalled()
+})

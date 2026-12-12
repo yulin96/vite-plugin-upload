@@ -36,8 +36,8 @@ export const parseDeployArgs = <T extends object>(args: string[], rules: Record<
       if (inline !== undefined) throw new Error(`${arg} does not take a value`)
       option[key] = op
     } else if (op === 'filename') {
-      const next = inline ?? args[i + 1]
-      option[key] = next && (inline !== undefined || !next.startsWith('-')) ? { fileName: inline ?? args[++i] } : true
+      const next = args[i + 1]
+      option[key] = inline !== undefined || (next && !next.startsWith('-')) ? { fileName: nextVal() } : true
     } else if (op === 'list') {
       ((option[key] ??= []) as string[]).push(nextVal())
     } else if (op === 'repeat') {

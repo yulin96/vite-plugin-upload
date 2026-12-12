@@ -14,11 +14,10 @@ const toResult = (t: UploadCandidate, success: boolean, retries: number, error?:
 
 export const runUploadWithRetry = async (
   task: UploadCandidate, maxAttempts: number, delayMs: number, run: () => Promise<void>,
-  hooks?: { onRetry?: (error: unknown, attempt: number) => void; onSuccess?: () => Promise<void> | void; onFail?: (error: Error) => void },
+  hooks?: { onRetry?: (error: unknown, attempt: number) => void; onFail?: (error: Error) => void },
 ): Promise<UploadResult> => {
   try {
     const { retries } = await retryAsync(maxAttempts, delayMs, run, hooks?.onRetry)
-    await hooks?.onSuccess?.()
     return toResult(task, true, retries)
   } catch (error) {
     const err = toError(error)
@@ -36,10 +35,8 @@ export async function uploadBatch<T extends UploadCandidate>(
 
   const totalFiles = candidates.length
   const totalBytes = tasks.reduce((sum, t) => sum + t.size, 0)
-  const isEntry = (t: T) => isHtmlFile(t.relativeFilePath)
-  const entryCount = tasks.filter(isEntry).length
-  const workers = tasks.length === 0 ? 0 : Math.max(1, Math.min(concurrency, Math.max(entryCount, tasks.length - entryCount)))
-  const queue = createUploadQueue(tasks, isEntry, results.length > 0)
+  const queue = createUploadQueue(tasks, (t) => isHtmlFile(t.relativeFilePath), results.length > 0)
+  const workers = Math.min(concurrency, queue.maxWorkers)
   const startAt = Date.now()
   let uploadedBytes = 0, failed = results.length, frameIndex = 0, lastReported = -1, lastTtyRender = 0
   const reportEvery = Math.max(1, Math.ceil(totalFiles / 6))

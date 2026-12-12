@@ -7,21 +7,19 @@ export default defineConfig(({ mode }): UserConfig => {
   const shouldDeployOss = mode === 'oss' || mode === 'oss-debug' || process.env.DEPLOY_OSS === '1'
   const isFtpDebug = mode === 'ftp-debug' || process.env.DEPLOY_FTP_DEBUG === '1'
   const isOssDebug = mode === 'oss-debug' || process.env.DEPLOY_OSS_DEBUG === '1'
-  const isAll = mode == 'all' || process.env.DEPLOY_ALL === '1'
+  const isAll = mode === 'all' || process.env.DEPLOY_ALL === '1'
 
   return {
     plugins: [
       vitePluginDeployOss({
         open: shouldDeployOss || isAll,
         debug: isOssDebug,
-        // showUploadedFiles: isOssDebug,
         accessKeyId: process.env.zAccessKeyId || '',
         accessKeySecret: process.env.zAccessKeySecret || '',
         bucket: process.env.zBucket || '',
         region: 'oss-cn-beijing',
         alias: process.env.zBucketAlias || '',
         uploadDir: '/test/vite-plugin-upload/oss/',
-        // skip: ['**/*.html', '**/pluginWebUpdateNotice/**'],
         overwrite: true,
         autoDelete: false,
         manifest: {
@@ -33,10 +31,8 @@ export default defineConfig(({ mode }): UserConfig => {
       vitePluginDeployFtp({
         open: shouldDeployFtp || isAll,
         debug: isFtpDebug,
-        // showUploadedFiles: isFtpDebug,
         uploadPath: '/__test/vite-plugin-upload/ftp/',
         singleBack: true,
-        // autoUpload: true,
         defaultFtp: process.env.zH5FtpName,
         ftps: [
           {

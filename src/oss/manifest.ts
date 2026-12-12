@@ -3,9 +3,10 @@ import { lstat, mkdir, open, readFile, stat, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, posix, relative, resolve, sep } from 'node:path'
 import { mapWithConcurrency } from '../shared/concurrency'
 import { timed, type DebugTimingEntry } from '../shared/deploy-output'
-import { getFileMd5, resolveOutDirFile, scanOutputDirectory } from '../shared/fs'
-import { injectManifestMeta, resolveBrowserEntry, writeGeneratedHtml } from './html'
-import type { ManifestPayload, UploadResult, UploadTask } from './types'
+import { createIgnoreMatcher, getFileMd5, resolveOutDirFile, scanOutputDirectory } from '../shared/fs'
+import { injectManifestMeta } from '../shared/manifest-meta'
+import { prepareGeneratedHtml, resolveBrowserEntry } from './html'
+import type { DeployOssOption, ManifestPayload, UploadResult, UploadTask } from './types'
 import { encodeUrlPath, normalizeObjectKey, resolveManifests, resolveUploadedFileUrl } from './utils/path'
 
 export const validateManifestFilePath = async (outDir: string, filePath: string, field = 'manifest.fileName'): Promise<void> => {
@@ -13,13 +14,19 @@ export const validateManifestFilePath = async (outDir: string, filePath: string,
   if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
     throw new Error(`${field} must resolve inside outDir`)
   }
+  const target = resolve(filePath)
   let current = resolve(outDir)
   for (const segment of rel.split(sep)) {
     current = resolve(current, segment)
     try {
-      if ((await lstat(current)).isSymbolicLink()) {
+      const info = await lstat(current)
+      if (info.isSymbolicLink()) {
         throw new Error(`${field} must not traverse a symbolic link inside outDir`)
       }
+      if (current === target) {
+        if (!info.isFile()) throw new Error(`${field} must point to a regular file`)
+        if (info.nlink > 1) throw new Error(`${field} must not overwrite a hard link`)
+      } else if (!info.isDirectory()) throw new Error(`${field} must not traverse a file`)
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') break
       throw error
@@ -28,13 +35,27 @@ export const validateManifestFilePath = async (outDir: string, filePath: string,
 }
 
 export async function prepareManifestResources(
-  outDir: string, manifests: ReturnType<typeof resolveManifests>, ignore: string[],
+  outDir: string, manifests: ReturnType<typeof resolveManifests>, skip: DeployOssOption['skip'],
   manifestLink: (fileName: string, page: string) => string,
 ): Promise<string[]> {
+  const patterns = skip ?? (manifests.length ? [] : ['**/index.html'])
+  const isIgnored = createIgnoreMatcher(Array.isArray(patterns) ? patterns : [patterns])
+  // Generated pages may not exist yet. Check their parents just as the directory scan does.
+  for (const { entry } of manifests) {
+    if (!entry) continue
+    let path = entry.path
+    while (path !== '.') {
+      if (isIgnored(path, path !== entry.path)) throw new Error(`skip excludes ${entry.field}: ${entry.path}`)
+      path = posix.dirname(path)
+    }
+  }
   const scanned = scanOutputDirectory(outDir, 'OSS', {
-    includeDotFiles: false, ignore, excludeFiles: new Set(manifests.map(({ fileName }) => fileName)),
+    includeDotFiles: false, isIgnored, excludeFiles: new Set(manifests.map(({ fileName }) => fileName)),
   })
+  if (!manifests.length) return scanned
+  const resources = new Set(scanned)
   const generated = new Set(manifests.flatMap(({ entry }) => entry?.generate ? [entry.path] : []))
+  const changes: Array<{ path: string; field: string; html: string; create: boolean }> = []
   for (const { fileName, run, entry } of manifests) {
     await validateManifestFilePath(outDir, resolveOutDirFile(outDir, fileName))
     if (!entry) continue
@@ -43,21 +64,26 @@ export async function prepareManifestResources(
     const url = manifestLink(fileName, entry.path)
     if (entry.generate) {
       const { target, href } = resolveBrowserEntry(entry.path, run)
-      if (!scanned.includes(target) || generated.has(target)) {
+      if (!resources.has(target) || generated.has(target)) {
         throw new Error(`manifest.run must point to an existing output file: ${target}`)
       }
-      await mkdir(dirname(path), { recursive: true })
-      await validateManifestFilePath(outDir, path, entry.field)
-      await writeGeneratedHtml(path, url, href)
+      const change = await prepareGeneratedHtml(path, url, href)
+      if (change) changes.push({ path, field: entry.field, ...change })
     } else {
-      if (!scanned.includes(entry.path)) throw new Error(`manifest.html was not found in outDir: ${entry.path}`)
+      if (!resources.has(entry.path)) throw new Error(`manifest.html was not found in outDir: ${entry.path}`)
       const original = await readFile(path, 'utf8')
       const updated = injectManifestMeta(original, url)
       if (updated === undefined) throw new Error(`manifest.html is missing a <head>: ${entry.path}`)
-      if (original !== updated) await writeFile(path, updated, 'utf8')
+      if (original !== updated) changes.push({ path, field: entry.field, html: updated, create: false })
     }
   }
-  return [...new Set([...scanned, ...generated])]
+  for (const { path, field, html, create } of changes) {
+    if (create) await mkdir(dirname(path), { recursive: true })
+    await validateManifestFilePath(outDir, path, field)
+    await writeFile(path, html, { encoding: 'utf8', flag: create ? 'wx' : 'w' })
+  }
+  for (const page of generated) resources.add(page)
+  return [...resources]
 }
 
 export async function createManifestContents(
@@ -81,8 +107,10 @@ async function writeManifestFile(outDir: string, filePath: string, payload: Mani
   try { await handle.writeFile(JSON.stringify(payload, null, 2), 'utf8') } finally { await handle.close() }
 }
 
-export async function writeLocalManifests(outDir: string, manifests: ReturnType<typeof resolveManifests>) {
-  const files = await prepareManifestResources(outDir, manifests, [], (fileName, page) =>
+export async function writeLocalManifests(
+  outDir: string, manifests: ReturnType<typeof resolveManifests>, skip: DeployOssOption['skip'],
+) {
+  const files = await prepareManifestResources(outDir, manifests, skip, (fileName, page) =>
     encodeUrlPath(posix.relative(posix.dirname(page), fileName)),
   )
   const contents = await createManifestContents(files.map((file) => ({

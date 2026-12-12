@@ -4,6 +4,8 @@ import os from 'node:os'
 import path from 'node:path'
 import type { Readable } from 'node:stream'
 import yazl from 'yazl'
+import { mapWithConcurrency } from '../../shared/concurrency'
+import { hasManifestMeta } from '../../shared/manifest-meta'
 import { scanOutputDirectory, walkDirectory } from '../../shared/fs'
 import { compareCodeUnit, normalizePathSegments, normalizeSlash, normalizeUrlLikeBase, toError } from '../../shared/path'
 import { isHtmlFile } from '../../shared/upload-queue'
@@ -26,18 +28,19 @@ export const resolveDisplayUrl = (alias: string | undefined, targetPath: string)
   return !rel ? base : base ? `${base}/${rel}` : `/${rel}`
 }
 
-export async function resolveFtpPageUrls(alias: string, targetDir: string, results: UploadResult[]): Promise<string[]> {
+export async function resolveFtpPageUrls(alias: string, targetDir: string, results: UploadResult[], mapping: Map<string, boolean>): Promise<string[]> {
   if (!alias) return []
   const pages = results.filter(({ relativeFilePath }) => isHtmlFile(relativeFilePath))
   if (!pages.length) return [resolveDisplayUrl(alias, targetDir)]
 
-  const mapped = (await Promise.all(pages.map(async (page) => {
-    const html = await fs.promises.readFile(page.file, 'utf8').catch(() => '')
-    return html.includes('<meta name="vite-plugin-upload-manifest"') ? page : null
-  }))).filter((page) => page !== null)
-
-  return (mapped.length ? mapped : pages)
-    .filter(({ success }) => success)
+  const uploaded = pages.filter((page) => page.success)
+  if (uploaded.length > 1) {
+    await mapWithConcurrency(uploaded, 16, async ({ file }) => {
+      if (!mapping.has(file)) mapping.set(file, hasManifestMeta(await fs.promises.readFile(file, 'utf8').catch(() => '')))
+    })
+  }
+  const mapped = uploaded.filter(({ file }) => mapping.get(file))
+  return (mapped.length ? mapped : uploaded)
     .sort((a, b) => Number(b.relativeFilePath === 'index.html') - Number(a.relativeFilePath === 'index.html')
       || compareCodeUnit(a.relativeFilePath, b.relativeFilePath))
     .map(({ name }) => {

@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { readFileSync, symlinkSync } from 'node:fs'
 import { join } from 'node:path'
@@ -30,4 +31,12 @@ test('terminates cleanly when scanning a circular directory symlink', () => {
   const { outDir } = createUploadFixture({ 'nested/a.js': 'abc' })
   symlinkSync(outDir, join(outDir, 'nested', 'loop'), 'junction')
   expect(getFtpUploadFiles(outDir)).toEqual(['nested/a.js'])
+})
+
+test.skipIf(process.platform === 'win32')('does not queue named pipes or links to them as uploadable files', () => {
+  const { outDir } = createUploadFixture({ 'app.js': 'ok' })
+  const pipe = join(outDir, 'pipe')
+  execFileSync('mkfifo', [pipe])
+  symlinkSync(pipe, join(outDir, 'linked'))
+  expect(getFtpUploadFiles(outDir)).toEqual(['app.js'])
 })
