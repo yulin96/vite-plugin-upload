@@ -212,11 +212,30 @@ The configuration tables show Vite plugin defaults. Both direct APIs and both CL
 | `retryDelay`      | `1000`           | Base retry delay in milliseconds, multiplied by the retry number. |
 | `ftps`            | -                | Multiple FTP server configs.                                              |
 | `defaultFtp`      | -                | Default FTP config name. Must identify one server.                        |
+| `transferMode`    | `'auto'`         | FTP upload behavior. Choose `'auto'`, `'stable'` or `'direct'`. |
 | `concurrency`     | `4`              | Number of simultaneous uploads.                                           |
 | `failOnError`     | `true`           | Fail the build when upload fails.                                         |
 | `debug`           | `false`          | Print debug timing.                                                       |
 | `fancy`           | `true`           | Show styled terminal output.                                              |
 | `showUploadedFiles` | `false`        | Print successfully uploaded file list.                                     |
+
+### FTP transfer modes
+
+- `auto` uploads each file under a temporary name in the same directory, checks
+  the remote byte count with `SIZE`, then renames it into place. This also covers
+  backups and the incremental snapshot. After a data connection reset, timeout
+  or size mismatch, retries and subsequent writes to that destination run one at
+  a time with pacing. Transfers already in flight can finish.
+- `stable` starts with one worker and paced transfers. Use this on connections
+  that frequently report `ECONNRESET (data socket)`. Set `transferMode: 'stable'`
+  in the Vite plugin or API options, or pass `--transferMode stable` on the CLI.
+- `direct` writes straight to the destination for servers that cannot use
+  `SIZE` or replace a file with `RNFR`/`RNTO`. An interruption can truncate the
+  live file. The plugin never switches to this mode automatically.
+
+A rename protects one file at a time. Earlier successful replacements remain
+in place if a later upload fails. A lost connection can leave a temporary
+`vite-*.part` file when retries run out.
 
 ## OSS Configuration
 

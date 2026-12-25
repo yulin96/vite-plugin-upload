@@ -52,6 +52,7 @@ const downloadRemoteTree = async (
 
 export const createBackupFile = async (
   client: Client, dir: string, alias: string, showBackFile = false, reporter?: TerminalReporter, remoteFiles?: FileInfo[],
+  write: (file: string, target: string) => Promise<unknown> = client.uploadFrom.bind(client),
 ): Promise<BackupSummary | null> => {
   const targetUrl = resolveDisplayUrl(alias, dir)
   const spinner = reporter?.spinner(`下载远程文件中 ${chalk.yellow(`==> ${targetUrl}`)}`) ?? null
@@ -71,7 +72,7 @@ export const createBackupFile = async (
     const remotePath = normalizeRemotePath(dir, fileName)
     await createZipFile(dlDir, zipPath)
     if (spinner) spinner.text = `压缩完成, 准备上传 ${chalk.yellow(`==> ${resolveDisplayUrl(alias, remotePath)}`)}`
-    await client.uploadFrom(zipPath, remotePath)
+    await write(zipPath, remotePath)
     spinner?.stop()
     return { title: '备份完成', items: [resolveDisplayUrl(alias, remotePath)] }
   } catch (error) {
@@ -84,6 +85,7 @@ export const createBackupFile = async (
 
 export const createSingleBackup = async (
   client: Client, dir: string, alias: string, singleBackFiles: string[], showBackFile = false, reporter?: TerminalReporter, remoteFiles?: FileInfo[],
+  write: (file: string, target: string) => Promise<unknown> = client.uploadFrom.bind(client),
 ): Promise<BackupSummary | null> => {
   const timestamp = formatTimestamp()
   const tempDir = createTempDir('single-backup')
@@ -135,7 +137,7 @@ export const createSingleBackup = async (
         const backupRemote = normalizeRemotePath(remoteDir, backupBase)
 
         await client.downloadTo(localPath, normalizeRemotePath(dir, fileName))
-        await client.uploadFrom(localPath, backupRemote)
+        await write(localPath, backupRemote)
         backedUp.push(resolveDisplayUrl(alias, backupRemote))
       } catch (error) {
         throw new Error(`Failed to back up ${fileName}: ${toError(error).message}`, { cause: error })

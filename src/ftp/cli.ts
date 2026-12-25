@@ -19,6 +19,7 @@ runDeployCli<DeployFtpOption>({
     '--alias': { rule: 'text', arg: '<url>', desc: 'Public URL alias' },
     '--defaultFtp': { rule: 'text', arg: '<name>', desc: 'Default FTP config name' },
     '--secure': { rule: { key: 'secure', value: true }, desc: 'Enable FTPS' },
+    '--transferMode': { rule: 'text', arg: '<mode>', desc: 'FTP transfer mode: auto (default), stable or direct' },
     '--concurrency': { rule: 'number', arg: '<number>', desc: 'Upload concurrency' },
     '--maxRetries': { rule: 'number', arg: '<number>', desc: 'Maximum attempts, default 3' },
     '--retryDelay': { rule: 'number', arg: '<number>', desc: 'Retry delay in ms' },

@@ -1,13 +1,15 @@
 import fc from 'fast-check'
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import type { Readable } from 'node:stream'
+import { buffer } from 'node:stream/consumers'
 import { build, type Plugin } from 'vite'
 import { beforeEach, expect, test, vi } from 'vitest'
 import * as sharedFs from '../src/shared/fs'
 import { vitePluginUpload } from '../src/index'
 import { createUploadFixture, uploadPathFor } from './helpers/upload'
 
-const remote = vi.hoisted(() => ({ put: vi.fn(), uploadFrom: vi.fn() }))
+const remote = vi.hoisted(() => ({ put: vi.fn(), uploadFrom: vi.fn(), publish: vi.fn() }))
 vi.mock('ali-oss', () => ({ default: class { put = remote.put; async head() { throw { status: 404 } } } }))
 vi.mock('basic-ftp', () => ({
   FileType: { File: 1, Directory: 2, SymbolicLink: 3 },
@@ -16,12 +18,24 @@ vi.mock('basic-ftp', () => ({
     async access() {}
     async ensureDir() {}
     async cd() {}
-    async size() { throw { code: 550 } }
-    async list() { return [] }
-    async uploadFrom(file: unknown, name: string) {
-      if (typeof file === 'string') return remote.uploadFrom(file, name)
-      expect(name).toMatch(/\/\.vite-upload\.json$/)
+    staged = new Map<string, string | Buffer>()
+    async size(name: string) {
+      const file = this.staged.get(name)
+      if (!file) throw { code: 550 }
+      return typeof file === 'string' ? readFileSync(file).length : file.length
     }
+    async list() { return [] }
+    async uploadFrom(file: string | Readable, name: string) {
+      if (typeof file === 'string') await remote.uploadFrom(file, name)
+      this.staged.set(name, typeof file === 'string' ? file : await buffer(file))
+    }
+    async rename(from: string, to: string) {
+      const file = this.staged.get(from)
+      if (typeof file === 'string') await remote.publish(file, to)
+      else expect(to).toMatch(/\/\.vite-upload\.json$/)
+      this.staged.delete(from)
+    }
+    async remove(name: string) { this.staged.delete(name) }
     close() {}
   },
 }))
@@ -78,7 +92,7 @@ test('defers OSS autoDelete until FTP has uploaded the same assets successfully'
   remote.uploadFrom.mockImplementation(async (file: string) => expect(readFileSync(file, 'utf8')).toBe(file.endsWith('a.js') ? 'asset' : 'entry'))
   await hook(plugins[1].closeBundle).call({} as never)
   expect(remote.put.mock.calls.map(([name]) => name)).toEqual(['assets/a.js'])
-  expect(remote.uploadFrom.mock.calls).toEqual([[uploadPathFor(outDir, 'a.js'), 'a.js'], [uploadPathFor(outDir, 'index.html'), 'index.html']])
+  expect(remote.publish.mock.calls).toEqual([[uploadPathFor(outDir, 'a.js'), 'a.js'], [uploadPathFor(outDir, 'index.html'), 'index.html']])
   expect(existsSync(join(outDir, 'a.js'))).toBe(false)
   expect(readFileSync(join(outDir, 'index.html'), 'utf8')).toBe('entry')
 })
@@ -89,7 +103,8 @@ test('retains local OSS assets when FTP fails even with failOnError=false', asyn
   configure(plugins, outDir)
   remote.uploadFrom.mockRejectedValue(new Error('FTP transfer rejected'))
   for (const plugin of plugins) await hook(plugin.closeBundle).call({} as never)
-  expect(remote.uploadFrom.mock.calls.map(([, name]) => name)).toEqual(['a.js'])
+  expect(remote.uploadFrom.mock.calls.map(([file]) => file)).toEqual([uploadPathFor(outDir, 'a.js')])
+  expect(remote.publish).not.toHaveBeenCalled()
   expect(readFileSync(join(outDir, 'a.js'), 'utf8')).toBe('asset')
   expect(readFileSync(join(outDir, 'index.html'), 'utf8')).toBe('entry')
 })
@@ -191,7 +206,7 @@ test('uses the actual Vite output directory instead of uploading and deleting st
     ],
   })
   expect(remote.put.mock.calls.map(([key]) => key)).toEqual(['assets/current.js'])
-  expect(remote.uploadFrom.mock.calls.map(([, name]) => name)).toEqual(['current.js', 'index.html'])
+  expect(remote.publish.mock.calls.map(([, name]) => name)).toEqual(['current.js', 'index.html'])
   expect(readFileSync(join(root, 'dist/stale.js'), 'utf8')).toBe('old')
   expect(existsSync(join(dir, 'current.js'))).toBe(false)
 })

@@ -1,8 +1,9 @@
 import { FileType, type Client, type FileInfo } from 'basic-ftp'
 import { createHash } from 'node:crypto'
 import { posix } from 'node:path'
-import { Readable, Writable } from 'node:stream'
+import { Writable } from 'node:stream'
 import type { UploadCandidate } from '../shared/upload-batch'
+import type { FtpWrite } from './transfer'
 import { normalizeRemotePath } from './utils/file'
 
 export const stateFile = '.vite-upload.json'
@@ -41,7 +42,7 @@ async function readState(client: Client, path: string) {
 }
 
 export async function planFtpUpload(
-  client: Client, dir: string, files: UploadCandidate[], incremental: boolean,
+  client: Client, dir: string, files: UploadCandidate[], incremental: boolean, write: FtpWrite,
 ) {
   const path = normalizeRemotePath(dir, stateFile)
   // SIZE 550 can also mean access denied. Inspect the directory before any write,
@@ -89,12 +90,11 @@ export async function planFtpUpload(
   const encode = (ids: string[]) => Buffer.from(JSON.stringify({ format: stateFormat, files: ids }))
   const snapshot = incremental && (changed.length || previous.size !== next.length) ? encode(next) : undefined
   if (snapshot && snapshot.length > maxStateBytes) throw new Error('FTP incremental state is too large')
-  const write = (bytes: Buffer) => client.uploadFrom(Readable.from([bytes]), path)
   return {
     changed,
     listing: root.filter((entry) => entry !== state),
     // An interrupted transfer must not leave a valid old snapshot on the server.
-    async invalidate() { if (state && changed.length) await write(encode([])) },
-    async commit() { if (snapshot) await write(snapshot) },
+    async invalidate() { if (state && changed.length) await write(encode([]), path) },
+    async commit() { if (snapshot) await write(snapshot, path) },
   }
 }

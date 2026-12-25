@@ -5,6 +5,7 @@ export type { UploadResult }
 
 export interface BaseOption extends CommonDeployOption {
   uploadPath: string | string[]
+  transferMode?: 'auto' | 'stable' | 'direct'
   singleBackFiles?: string[]
   singleBack?: boolean
   maxRetries?: number

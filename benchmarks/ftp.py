@@ -57,7 +57,7 @@ def main():
         site = home / "site"
         site.mkdir(parents=True)
         authorizer = DummyAuthorizer()
-        authorizer.add_user("bench", "bench", str(home), perm="elw")
+        authorizer.add_user("bench", "bench", str(home), perm="elwfd")
         handler = type("BenchHandler", (FTPHandler,), {"authorizer": authorizer})
         server = FTPServer(("127.0.0.1", 0), handler)
         stop = Event()

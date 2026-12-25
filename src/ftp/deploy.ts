@@ -2,7 +2,7 @@ import { checkbox, select } from '@inquirer/prompts'
 import { Client } from 'basic-ftp'
 import chalk from 'chalk'
 import path from 'node:path'
-import { retryAsync } from '../shared/concurrency'
+import { retryAsync, sleep } from '../shared/concurrency'
 import {
   finishDeployDisplay, logDeployError, prepareLocalFiles, renderDeploymentStart, timed, uploadTotals, type DebugTimingEntry,
 } from '../shared/deploy-output'
@@ -13,6 +13,7 @@ import { TerminalReporter } from '../shared/terminal-reporter'
 import { runUploadWithRetry, uploadBatch, type UploadCandidate, type UploadWorker } from '../shared/upload-batch'
 import { createBackupFile, createSingleBackup, renderBackupPanel } from './backup'
 import { planFtpUpload, stateFile } from './incremental'
+import { createFtpTransfer, isTransferError, type FtpWrite } from './transfer'
 import type { DeployFtpOption, DeployFtpResult, DeployTargetResult, FtpConfig, FtpConnectConfig, ValidFtpConfig } from './types'
 import { getFtpUploadFiles, normalizeFtpUploadPath, normalizeRemotePath, resolveFtpPageUrls } from './utils/file'
 
@@ -36,7 +37,7 @@ export const deployFtp = async (option: DeployFtpOption): Promise<DeployFtpResul
   const safe = (option || {}) as DeployFtpOption & HashContext
   const {
     open = true, outDir: optOutDir = 'dist', uploadPath = '', singleBack = false, singleBackFiles = ['index.html'],
-    showBackFile = false, showUploadedFiles = false, debug = false, maxRetries = 3, retryDelay = 1000,
+    showBackFile = false, showUploadedFiles = false, debug = false, maxRetries = 3, retryDelay = 1000, transferMode = 'auto',
     [deploymentHashes]: hashes, incremental = true, autoUpload = false, fancy = true, failOnError = true, concurrency = 4,
   } = safe
   const outDir = normalizeSlash(path.resolve(optOutDir))
@@ -55,6 +56,7 @@ export const deployFtp = async (option: DeployFtpOption): Promise<DeployFtpResul
   if (typeof optOutDir !== 'string' || !optOutDir.trim()) errors.push('outDir is required')
   if (!uploadPaths.length) errors.push('uploadPath is required')
   uploadPaths.forEach((p, i) => { if (typeof p !== 'string' || !p.trim()) errors.push(`uploadPath${uploadPaths.length > 1 ? `[${i}]` : ''} is required`) })
+  if (!['auto', 'stable', 'direct'].includes(transferMode)) errors.push('transferMode must be auto, stable or direct')
   if (!Number.isInteger(maxRetries) || maxRetries < 1) errors.push('maxRetries must be >= 1')
   if (!Number.isFinite(retryDelay) || retryDelay < 0) errors.push('retryDelay must be >= 0')
   if (!Number.isInteger(concurrency) || concurrency < 1) errors.push('concurrency must be >= 1')
@@ -94,7 +96,10 @@ export const deployFtp = async (option: DeployFtpOption): Promise<DeployFtpResul
   } finally { hashes?.clear() }
   const localPrepareMs = Date.now() - localStart
 
-  const uploadFiles = async (connectConfig: FtpConnectConfig, targetDir: string, preflightClient: Client, candidates: UploadCandidate[]) => {
+  const uploadFiles = async (
+    connectConfig: FtpConnectConfig, targetDir: string, preflightClient: Client,
+    candidates: UploadCandidate[], transfer: ReturnType<typeof createFtpTransfer>,
+  ) => {
     const debugEntries: DebugTimingEntry[] = []
     const metrics = { connectMs: 0, rootDirMs: 0, switchDirMs: 0, uploadMs: 0 }
     const ensuredDirs = new Map<string, Promise<void>>()
@@ -144,7 +149,7 @@ export const deployFtp = async (option: DeployFtpOption): Promise<DeployFtpResul
             const remoteDir = normalizeSlash(path.posix.dirname(task.name))
             if (remoteDir && remoteDir !== '.') await ensureDir(remoteDir)
             const t = Date.now()
-            await client.uploadFrom(task.filePath, path.posix.basename(task.name))
+            await transfer.upload(client, task.filePath, path.posix.basename(task.name), task.size, remoteDir)
             metrics.uploadMs += Date.now() - t
           } catch (error) {
             connected = false; rooted = false; curDir = ''
@@ -158,7 +163,7 @@ export const deployFtp = async (option: DeployFtpOption): Promise<DeployFtpResul
       } finally { if (!seed) client.close() }
     }
 
-    const batch = await uploadBatch(candidates, concurrency, reporter, '文件上传完成', (worker, count) =>
+    const batch = await uploadBatch(candidates, transferMode === 'stable' ? 1 : concurrency, reporter, '文件上传完成', (worker, count) =>
       Promise.all(Array.from({ length: count }, (_, i) => runWorker(worker, i === 0 ? preflightClient : undefined))),
     )
     debugEntries.push(
@@ -185,6 +190,24 @@ export const deployFtp = async (option: DeployFtpOption): Promise<DeployFtpResul
 
     const connectConfig: FtpConnectConfig = { host, port, user, password, secure, secureOptions }
     const preflightClient = new Client()
+    const transfer = createFtpTransfer(transferMode)
+    // Backups and snapshots use absolute paths and run outside the worker retry loop.
+    const write: FtpWrite = async (source, target) => {
+      for (let attempt = 1; ; attempt++) {
+        try {
+          if (attempt > 1) {
+            await preflightClient.access(connectConfig)
+            await preflightClient.cd(targetDir)
+          }
+          await transfer.upload(preflightClient, source, target)
+          return
+        } catch (error) {
+          if (attempt >= maxRetries || !isTransferError(error)) throw error
+          preflightClient.close()
+          await sleep(retryDelay * attempt)
+        }
+      }
+    }
     const spinner = reporter.spinner(`连接到 ${displayName}...`)
     try {
       await timed(debugEntries, '预检连接', () => connectWithRetry(preflightClient, connectConfig, maxRetries, retryDelay, Boolean(spinner)), { group: '前置操作' })
@@ -193,7 +216,7 @@ export const deployFtp = async (option: DeployFtpOption): Promise<DeployFtpResul
 
       const candidates = localFiles.map((f) => ({ ...f, name: normalizeRemotePath(targetDir, f.relativeFilePath) }))
       const plan = await timed(debugEntries, '对比远端文件', () =>
-        planFtpUpload(preflightClient, targetDir, candidates, incremental))
+        planFtpUpload(preflightClient, targetDir, candidates, incremental, write))
       if (plan.changed.length && (singleBack || !autoUpload)) {
         const fileList = plan.listing
         const backupFiles = !incremental ? singleBackFiles : singleBackFiles.filter((file) =>
@@ -202,8 +225,8 @@ export const deployFtp = async (option: DeployFtpOption): Promise<DeployFtpResul
         if (shouldBackup) {
           const summary = await timed(debugEntries, '执行备份', () =>
             singleBack
-              ? createSingleBackup(preflightClient, targetDir, normalizedAlias, backupFiles, showBackFile, reporter, fileList)
-              : createBackupFile(preflightClient, targetDir, normalizedAlias, showBackFile, reporter, fileList),
+              ? createSingleBackup(preflightClient, targetDir, normalizedAlias, backupFiles, showBackFile, reporter, fileList, write)
+              : createBackupFile(preflightClient, targetDir, normalizedAlias, showBackFile, reporter, fileList, write),
           { group: '前置操作', detail: (s) => (s ? `${s.items.length} 个备份文件` : '未生成备份') })
           if (summary) console.log(renderBackupPanel(summary))
         } else if (debug) {
@@ -212,7 +235,7 @@ export const deployFtp = async (option: DeployFtpOption): Promise<DeployFtpResul
       }
 
       await plan.invalidate()
-      const { results, debugEntries: uploadDebug } = await uploadFiles(connectConfig, targetDir, preflightClient, candidates)
+      const { results, debugEntries: uploadDebug } = await uploadFiles(connectConfig, targetDir, preflightClient, candidates, transfer)
       if (debug) debugEntries.push(...uploadDebug)
       const totals = uploadTotals(results)
       if (!totals.failedCount) await plan.commit()
@@ -226,7 +249,10 @@ export const deployFtp = async (option: DeployFtpOption): Promise<DeployFtpResul
       spinner?.stop()
       logDeployError(error, debug, debugEntries, startTime)
       return { name: resultName, totalFiles: localFiles.length, failedCount: localFiles.length || 1, error: toError(error) }
-    } finally { preflightClient.close() }
+    } finally {
+      await transfer.cleanup(preflightClient, connectConfig)
+      preflightClient.close()
+    }
   }
 
   const selectConfigs = async (): Promise<ValidFtpConfig[]> => {

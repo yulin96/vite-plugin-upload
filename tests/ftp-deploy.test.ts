@@ -1,13 +1,15 @@
 import fc from 'fast-check'
 import fs from 'node:fs'
 import { join } from 'node:path'
+import type { Readable } from 'node:stream'
+import { buffer } from 'node:stream/consumers'
 import { stripVTControlCharacters } from 'node:util'
 import { beforeEach, expect, test, vi } from 'vitest'
 import { deployFtp } from '../src/ftp/deploy'
 import { createUploadFixture, deferred, uploadPathFor } from './helpers/upload'
 
 const ftpMock = vi.hoisted(() => ({
-  writeState: vi.fn(), size: vi.fn(), access: vi.fn(), ensureDir: vi.fn(), cd: vi.fn(), list: vi.fn(), uploadFrom: vi.fn(), downloadTo: vi.fn(), close: vi.fn(),
+  publish: vi.fn(), writeState: vi.fn(), size: vi.fn(), access: vi.fn(), ensureDir: vi.fn(), cd: vi.fn(), list: vi.fn(), uploadFrom: vi.fn(), downloadTo: vi.fn(), close: vi.fn(),
   constructor: vi.fn(), select: vi.fn(), checkbox: vi.fn(),
 }))
 vi.mock('basic-ftp', () => ({
@@ -19,10 +21,23 @@ vi.mock('basic-ftp', () => ({
     ensureDir(...args: unknown[]) { return ftpMock.ensureDir.apply(this, args) }
     cd(...args: unknown[]) { return ftpMock.cd.apply(this, args) }
     list(...args: unknown[]) { return ftpMock.list.apply(this, args) }
-    size = ftpMock.size
-    uploadFrom(...args: unknown[]) {
-      return (typeof args[0] === 'string' ? ftpMock.uploadFrom : ftpMock.writeState).apply(this, args)
+    staged = new Map<string, string | Buffer>()
+    async size(name: string) {
+      const source = this.staged.get(name)
+      if (source === undefined) return ftpMock.size(name)
+      return typeof source === 'string' ? fs.statSync(source).size : source.length
     }
+    async uploadFrom(source: string | Readable, name: string) {
+      if (typeof source === 'string') await ftpMock.uploadFrom.call(this, source, name)
+      this.staged.set(name, typeof source === 'string' ? source : await buffer(source))
+    }
+    async rename(from: string, to: string) {
+      const source = this.staged.get(from)
+      if (typeof source === 'string') await ftpMock.publish(source, to)
+      else await ftpMock.writeState(source, to)
+      this.staged.delete(from)
+    }
+    async remove(name: string) { this.staged.delete(name) }
     downloadTo(...args: unknown[]) { return ftpMock.downloadTo.apply(this, args) }
     close() { ftpMock.close.call(this) }
   },
@@ -84,7 +99,7 @@ test('deduplicates normalized targets and scans local files once across targets'
   const result = await deployFtp({ ...deploymentOptions, outDir, uploadPath: ['/assets/', 'assets', '/other'] })
   expect(result).toMatchObject({ success: true, totalFiles: 2, failedCount: 0 })
   expect(result.targets.map((target) => target.name)).toEqual(['example.com /assets', 'example.com /other'])
-  expect(ftpMock.uploadFrom.mock.calls).toEqual([[uploadPathFor(outDir, 'nested/a.js'), 'a.js'], [uploadPathFor(outDir, 'nested/a.js'), 'a.js']])
+  expect(ftpMock.publish.mock.calls).toEqual([[uploadPathFor(outDir, 'nested/a.js'), 'a.js'], [uploadPathFor(outDir, 'nested/a.js'), 'a.js']])
   expect(ftpMock.ensureDir).toHaveBeenCalledWith('/assets')
   expect(ftpMock.ensureDir).toHaveBeenCalledWith('/other')
   expect(ftpMock.ensureDir).toHaveBeenCalledWith('nested')
@@ -131,7 +146,7 @@ test('autoUpload does not prompt for backups when remote files exist', async () 
   expect((await deployFtp({ ...deploymentOptions, outDir })).success).toBe(true)
   expect(ftpMock.select).not.toHaveBeenCalled()
   expect(ftpMock.checkbox).not.toHaveBeenCalled()
-  expect(ftpMock.uploadFrom).toHaveBeenCalledExactlyOnceWith(uploadPathFor(outDir, 'index.html'), 'index.html')
+  expect(ftpMock.publish).toHaveBeenCalledExactlyOnceWith(uploadPathFor(outDir, 'index.html'), 'index.html')
 })
 
 test.each([true, false])('backup failures prevent overwriting application files with failOnError=%s', async (failOnError) => {
@@ -172,7 +187,8 @@ test.each([true, false])('does not publish HTML when an asset fails with failOnE
   const deployment = deployFtp({ ...deploymentOptions, outDir, failOnError })
   if (failOnError) await expect(deployment).rejects.toThrow('Failed to deploy')
   else expect((await deployment).success).toBe(false)
-  expect(ftpMock.uploadFrom.mock.calls).toEqual([[uploadPathFor(outDir, 'a.js'), 'a.js']])
+  expect(ftpMock.uploadFrom.mock.calls).toEqual([[uploadPathFor(outDir, 'a.js'), expect.stringMatching(/\.part$/)]])
+  expect(ftpMock.publish).not.toHaveBeenCalled()
 })
 
 test('bounds concurrency per connection and publishes HTML only after all assets finish', async () => {
@@ -181,7 +197,7 @@ test('bounds concurrency per connection and publishes HTML only after all assets
   const release = deferred()
   const activeClients = new Set<unknown>()
   let peak = 0
-  ftpMock.uploadFrom.mockImplementation(async function (this: unknown, _file: string, name: string) {
+  ftpMock.uploadFrom.mockImplementation(async function (this: unknown, name: string) {
     expect(activeClients.has(this)).toBe(false)
     activeClients.add(this)
     peak = Math.max(peak, activeClients.size)
@@ -193,12 +209,12 @@ test('bounds concurrency per connection and publishes HTML only after all assets
   await fullWindow.promise
   try {
     expect(ftpMock.uploadFrom).toHaveBeenCalledTimes(2)
-    expect(ftpMock.uploadFrom.mock.calls.some(([, name]) => name === 'index.html')).toBe(false)
+    expect(ftpMock.uploadFrom.mock.calls.some(([file]) => file.endsWith('index.html'))).toBe(false)
   } finally { release.resolve() }
   expect(await deployment).toMatchObject({ success: true, totalFiles: 4, failedCount: 0 })
   expect(peak).toBe(2)
-  expect(ftpMock.uploadFrom.mock.calls.at(-1)).toEqual([uploadPathFor(outDir, 'index.html'), 'index.html'])
-  expect(ftpMock.uploadFrom.mock.calls.map(([, name]) => name).sort()).toEqual(['a.js', 'b.js', 'c.js', 'index.html'])
+  expect(ftpMock.publish.mock.calls.at(-1)).toEqual([uploadPathFor(outDir, 'index.html'), 'index.html'])
+  expect(ftpMock.publish.mock.calls.map(([, name]) => name).sort()).toEqual(['a.js', 'b.js', 'c.js', 'index.html'])
   expect(ftpMock.close).toHaveBeenCalledTimes(2)
 })
 
@@ -239,6 +255,7 @@ test.each([
 })
 
 test.each([
+  { transferMode: 'invalid' as never },
   { outDir: '' },
   { outDir: '   ' },
   { port: Number.NaN },
@@ -322,10 +339,8 @@ test('rejects an ambiguous default server before opening a connection', async ()
 function simulateFtpState() {
   const states = new Map<string, Buffer>()
   const files = new Map<string, number>([['index.html', 4], ['app.js', 3]])
-  ftpMock.writeState.mockImplementation(async (source: AsyncIterable<Buffer>, path: string) => {
-    const chunks = []
-    for await (const chunk of source) chunks.push(chunk)
-    states.set(path, Buffer.concat(chunks))
+  ftpMock.writeState.mockImplementation(async (bytes: Buffer, path: string) => {
+    states.set(path, bytes)
   })
   ftpMock.size.mockImplementation(async (path: string) => {
     if (!states.has(path)) throw { code: 550 }
@@ -347,6 +362,7 @@ test('FTP skips unchanged files and their backups, repairs missing files and inv
   await deployFtp(options)
   expect(states.size).toBe(1)
   ftpMock.uploadFrom.mockClear()
+  ftpMock.publish.mockClear()
   ftpMock.writeState.mockClear()
   const repeat = await deployFtp({ ...options, singleBack: true })
   expect(repeat).toMatchObject({ success: true, totalFiles: 2, skippedCount: 2, uploadedBytes: 0 })
@@ -354,7 +370,7 @@ test('FTP skips unchanged files and their backups, repairs missing files and inv
   expect(ftpMock.writeState).not.toHaveBeenCalled()
   fs.writeFileSync(join(outDir, 'app.js'), 'two')
   expect(await deployFtp({ ...options, singleBack: true })).toMatchObject({ skippedCount: 1, uploadedBytes: 3 })
-  expect(ftpMock.uploadFrom.mock.calls.map(([, name]) => name)).toEqual(['app.js'])
+  expect(ftpMock.publish.mock.calls.map(([, name]) => name)).toEqual(['app.js'])
   files.delete('app.js')
   expect(await deployFtp(options)).toMatchObject({ skippedCount: 1, uploadedBytes: 3 })
   files.set('app.js', 3)
@@ -376,8 +392,9 @@ test('interrupted FTP writes cannot cause a rollback to skip partially overwritt
   fs.writeFileSync(join(outDir, 'app.js'), 'one')
   fs.writeFileSync(join(outDir, 'index.html'), 'home')
   ftpMock.uploadFrom.mockClear()
+  ftpMock.publish.mockClear()
   expect(await deployFtp(options)).toMatchObject({ success: true, skippedCount: 0 })
-  expect(ftpMock.uploadFrom.mock.calls.map(([, name]) => name)).toEqual(['app.js', 'index.html'])
+  expect(ftpMock.publish.mock.calls.map(([, name]) => name)).toEqual(['app.js', 'index.html'])
 })
 
 test('FTP refuses local state collisions and aborts before overwrite if invalidation fails', async () => {
@@ -386,6 +403,7 @@ test('FTP refuses local state collisions and aborts before overwrite if invalida
   simulateFtpState()
   await deployFtp(options)
   ftpMock.uploadFrom.mockClear()
+  ftpMock.publish.mockClear()
   fs.writeFileSync(join(outDir, 'app.js'), 'two')
   ftpMock.writeState.mockRejectedValueOnce(new Error('read-only'))
   await expect(deployFtp(options)).rejects.toThrow('Failed to deploy')
