@@ -380,6 +380,28 @@ test('FTP skips unchanged files and their backups, repairs missing files and inv
   expect(await deployFtp(options)).toMatchObject({ skippedCount: 0 })
 })
 
+test('a zero-byte FTP snapshot triggers a full upload and restores incremental uploads', async () => {
+  const { outDir } = createUploadFixture({ 'app.js': 'one', 'index.html': 'home' })
+  const options = { ...deploymentOptions, outDir }
+  const { states } = simulateFtpState()
+  states.set('/assets/.vite-upload.json', Buffer.alloc(0))
+
+  expect(await deployFtp(options)).toMatchObject({ success: true, skippedCount: 0, uploadedBytes: 7 })
+  expect(ftpMock.publish.mock.calls.map(([, name]) => name)).toEqual(['app.js', 'index.html'])
+  expect(await deployFtp(options)).toMatchObject({ success: true, skippedCount: 2, uploadedBytes: 0 })
+})
+
+test('an empty download of a nonempty FTP state file never authorizes an overwrite', async () => {
+  const { outDir } = createUploadFixture({ 'app.js': 'one' })
+  const { states } = simulateFtpState()
+  states.set('/assets/.vite-upload.json', Buffer.from('personal data'))
+  ftpMock.downloadTo.mockImplementationOnce(async dest => dest.end())
+
+  await expect(deployFtp({ ...deploymentOptions, outDir })).rejects.toThrow('Failed to deploy')
+  expect(ftpMock.uploadFrom).not.toHaveBeenCalled()
+  expect(ftpMock.writeState).not.toHaveBeenCalled()
+})
+
 test('interrupted FTP writes cannot cause a rollback to skip partially overwritten files', async () => {
   const { outDir } = createUploadFixture({ 'app.js': 'one', 'index.html': 'home' })
   const options = { ...deploymentOptions, outDir }

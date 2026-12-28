@@ -175,8 +175,10 @@ to override a disabled setting. Neither mode deletes obsolete remote files.
   that a state file is missing.
   Missing files, size changes and files with a reliable timestamp newer than
   the snapshot are re-uploaded. Missing or recognizably truncated snapshots trigger a full
-  upload. A previous snapshot is invalidated before overwrites, even for forced
-  uploads. Only successful incremental deployments commit a new snapshot.
+  upload. A zero-byte snapshot also triggers a full upload when both the directory
+  listing and the download confirm it is empty. A previous snapshot is invalidated
+  before overwrites, even for forced uploads. Only successful incremental
+  deployments commit a new snapshot.
   Unchanged files need no selected-file backup.
 - In a combined `vitePluginUpload()` deployment, FTP can reuse MD5 values
   computed by OSS for unchanged files within that build. The plugin compares

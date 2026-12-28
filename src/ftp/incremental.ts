@@ -14,7 +14,7 @@ const maxStateBytes = 16 * 1024 * 1024
 const fingerprint = (file: string, md5: string) =>
   createHash('sha256').update(file).update('\0').update(md5).digest('hex')
 
-async function readState(client: Client, path: string) {
+async function readState(client: Client, path: string, listedSize: number) {
   const chunks: Buffer[] = []
   let size = 0
   await client.downloadTo(new Writable({
@@ -25,6 +25,8 @@ async function readState(client: Client, path: string) {
       done()
     },
   }), path)
+  // An interrupted direct write can leave a zero-byte snapshot. Confirm it in both LIST and RETR.
+  if (listedSize === 0 && size === 0) return new Set<string>()
   const raw = Buffer.concat(chunks).toString('utf8')
   let state
   try { state = JSON.parse(raw) }
@@ -60,7 +62,7 @@ export async function planFtpUpload(
   if (state && (state.name !== stateFile || state.type !== FileType.File || state.size > maxStateBytes)) {
     throw new Error(`Invalid FTP state file: ${path}`)
   }
-  const previous = state ? await readState(client, path) : new Set<string>()
+  const previous = state ? await readState(client, path, state.size) : new Set<string>()
   const next: string[] = []
   const dirs = new Map<string, Map<string, FileInfo>>()
   const index = (entries: FileInfo[]) => new Map(entries.map((entry) => [entry.name, entry]))
